@@ -18,6 +18,7 @@ object OpenVpnDocument {
         "secret", "server", "server-bridge", "tls-server", "mode", "tls-export-cert", "askpass",
         "http-proxy", "socks-proxy", "http-proxy-user-pass", "http-proxy-override", "providers", "engine",
         "pkcs11-providers", "replay-persist", "tmp-dir", "tls-crypt-v2-verify", "learn-address", "iproute",
+        "dns-updown", "allow-pull-fqdn",
         // Sends the MAC address, kernel version and UV_ variables to the server.
         "push-peer-info")
     private val owned = setOf("dev", "dev-type", "route-noexec", "ifconfig-noexec", "persist-tun",
@@ -156,17 +157,25 @@ object OpenVpnDocument {
         // be configured before the first block, not appended afterward.
         if (proxy != null) result.append("proto tcp-client\nhttp-proxy ").append(quoted(proxy.endpoint.host)).append(' ')
             .append(proxy.endpoint.port).append(' ').append(quoted(proxy.authFile)).append(" basic\n")
+        val globalProto = parsed.lastOrNull { it.key == "proto" }?.arguments?.firstOrNull().orEmpty()
         var connectionBlock = false
+        var blockProto = globalProto
         var keyBlock = false
         for (line in parsed) {
             val key = line.key
-            when (line.raw.trim()) { "<connection>" -> connectionBlock = true; "</connection>" -> connectionBlock = false }
+            when (line.raw.trim()) {
+                "<connection>" -> { connectionBlock = true; blockProto = globalProto }
+                "</connection>" -> { connectionBlock = false; blockProto = globalProto }
+            }
+            if (connectionBlock && key == "proto") blockProto = line.arguments.firstOrNull().orEmpty()
             // With a Keystore key, no private key material may reach OpenVPN.
             if (externalKey && line.raw.trim() in setOf("<key>", "<pkcs12>")) { keyBlock = true; continue }
             if (keyBlock) { if (line.raw.trim() in setOf("</key>", "</pkcs12>")) keyBlock = false; continue }
             when {
                 externalKey && key in setOf("key", "pkcs12") -> Unit
-                key in owned || (proxy != null && key == "proto") -> Unit
+                // Full-tunnel VPN ignores split routes; dropping client route lines
+                // prevents pre-OPENTUN hostname route lookups inside OpenVPN.
+                key in owned || key in setOf("route", "route-ipv6", "redirect-gateway") || (proxy != null && key == "proto") -> Unit
                 key in fileOptions && line.arguments.isNotEmpty() -> {
                     result.append(key).append(' ').append(quoted(credentials(line.arguments[0])))
                     line.arguments.drop(1).forEach { result.append(' ').append(quoted(it)) }
@@ -174,9 +183,15 @@ object OpenVpnDocument {
                 }
                 key == "remote" -> {
                     // Top-level remotes fail over in order. A connection block
-                    // holds one remote, so it keeps the preferred address.
-                    val addresses = resolvedHosts[line.arguments[0].removeSurrounding("[", "]")] ?: listOf(line.arguments[0])
-                    for (address in if (connectionBlock) addresses.take(1) else addresses) {
+                    // holds one remote, filtered to match any explicit v4/v6 proto.
+                    val rawAddresses = resolvedHosts[line.arguments[0].removeSurrounding("[", "]")] ?: listOf(line.arguments[0])
+                    val effectiveProto = if (proxy != null) "" else (line.arguments.getOrNull(2) ?: blockProto).lowercase(Locale.ROOT)
+                    val filtered = when {
+                        effectiveProto.endsWith("4") || effectiveProto.startsWith("tcp4") -> rawAddresses.filter { ':' !in it }
+                        effectiveProto.endsWith("6") || effectiveProto.startsWith("tcp6") -> rawAddresses.filter { ':' in it }
+                        else -> rawAddresses
+                    }.ifEmpty { rawAddresses }
+                    for (address in if (connectionBlock) filtered.take(1) else filtered) {
                         result.append("remote ").append(quoted(address))
                         line.arguments.drop(1).take(if (proxy == null) 2 else 1).forEach { result.append(' ').append(quoted(it)) }
                         if (proxy != null) result.append(" tcp-client")

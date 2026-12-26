@@ -82,7 +82,7 @@ class TunnelControllerTest {
     @Test fun connectEstablishesABlockingTunBeforeStartingTheEngine() {
         val session = connected()
         assertTrue(platform.tunOpen && platform.status.vpnActive && platform.status.running)
-        assertEquals(listOf("bind:wifi", "advertise:wifi", "establish", "resolve"), platform.events)
+        assertEquals(listOf("establish", "bind:wifi", "advertise:wifi", "resolve"), platform.events)
         assertEquals("VPN connected: TCP and DNS tunneled; other UDP blocked", platform.status.message)
         assertEquals(42L, platform.status.startedAt)
         assertTrue(controller.accepts(session))
@@ -276,5 +276,53 @@ class TunnelControllerTest {
         controller.engineEvent(EngineEvent.NOTICE, "The server answered as SOCKS5", session)
         assertEquals("The server answered as SOCKS5", platform.notice)
         assertEquals(ConnectionStage.CONNECTED, platform.status.stage)
+    }
+
+    @Test fun offlineBootStartupOpensBlockingTunAndAutoConnectsWhenNetworkArrives() {
+        platform.network = null
+        controller.start(null)
+        scope.runCurrent()
+        assertTrue("Blocking TUN must open immediately even when offline at boot", platform.tunOpen)
+        assertFalse("VpnService must stay alive waiting for a network", platform.serviceStopped)
+        assertEquals(ConnectionStage.ERROR, platform.status.stage)
+        // Wi-Fi associates 1s later.
+        platform.network = NetworkSnapshot("wifi", 1)
+        platform.engineReady = true
+        controller.networkChanged()
+        settle()
+        assertEquals(1, platform.started.size)
+        assertEquals(ConnectionStage.CONNECTING, platform.status.stage)
+    }
+
+    @Test fun strictPrivateDnsBlocksBothProxyVpnAndOpenVpnWithTunOpen() {
+        val ovpnProfile = TunnelProfile(name = "ovpn", config = "", mode = ConnectionMode.OPENVPN)
+        platform.profileValue = ovpnProfile
+        platform.settingsValue = AppSettings(selectedProfileId = ovpnProfile.id)
+        platform.network = NetworkSnapshot("wifi", 1, strictPrivateDns = true)
+        controller.start(null)
+        scope.runCurrent()
+        assertTrue("Blocking TUN must stay open while Strict Private DNS is active", platform.tunOpen)
+        assertFalse(platform.serviceStopped)
+        assertEquals(ConnectionStage.ERROR, platform.status.stage)
+        assertTrue(platform.status.message.contains("Private DNS"))
+        assertTrue(platform.started.isEmpty())
+        // User switches Android Private DNS to Automatic.
+        platform.network = NetworkSnapshot("wifi", 2, strictPrivateDns = false)
+        platform.engineReady = true
+        controller.networkChanged()
+        settle()
+        assertEquals(1, platform.started.size)
+    }
+
+    @Test fun packageCoverageChangeReestablishesPerAppVpnImmediately() {
+        val perApp = vpnProfile.copy(includedApps = listOf("com.anthropic.claude"))
+        platform.profileValue = perApp
+        platform.settingsValue = AppSettings(selectedProfileId = perApp.id)
+        connected()
+        platform.events.clear()
+        controller.packageCoverageChanged()
+        scope.runCurrent()
+        assertTrue("establish" in platform.events)
+        assertEquals(2, platform.started.size)
     }
 }

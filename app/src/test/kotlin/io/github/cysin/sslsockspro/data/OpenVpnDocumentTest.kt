@@ -72,4 +72,14 @@ class OpenVpnDocumentTest {
         assertTrue(text.contains("auth-retry interact\n"))
         assertFalse(text.contains("nointeract"))
     }
+    @Test fun connectionBlocksSelectMatchingAddressFamilyAndDropHostnameSplitRoutes() {
+        val v4Block = "client\nca ca.pem\nroute intranet.corp.example 255.255.255.255\n<connection>\nremote vpn.example 1194 udp4\n</connection>\n"
+        val rendered = OpenVpnDocument.runtime(v4Block, { "/private/ca.pem" }, "/private/control.sock", null,
+            mapOf("vpn.example" to listOf("2001:db8::1", "192.0.2.9")))
+        assertTrue(rendered.contains("remote \"192.0.2.9\" \"1194\" \"udp4\""))
+        assertFalse(rendered.contains("2001:db8::1"))
+        assertFalse(rendered.contains("intranet.corp.example"))
+        assertThrows(IllegalArgumentException::class.java) { OpenVpnDocument.validate(profile + "allow-pull-fqdn\n") }
+        assertThrows(IllegalArgumentException::class.java) { OpenVpnDocument.validate(profile + "dns-updown force\n") }
+    }
 }

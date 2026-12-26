@@ -176,9 +176,9 @@ object Credentials {
     }
 
     fun validate(profile: TunnelProfile) {
-        if (profile.mode == ConnectionMode.PROXY_VPN) {
-            require(io.github.cysin.sslsockspro.network.TunneledDns.isValidEndpoint(profile.dnsEndpoint)) {
-                "DNS endpoint must use https://, tls://, or tcp:// without embedded credentials"
+        if (profile.mode == ConnectionMode.PROXY_VPN && profile.dnsMode == io.github.cysin.sslsockspro.model.DnsMode.DOH) {
+            if (!io.github.cysin.sslsockspro.network.TunneledDns.isValidEndpoint(profile.dnsEndpoint)) {
+                throw io.github.cysin.sslsockspro.config.ConfigException("DNS endpoint must use https://, tls://, or proxy-local tcp:// without embedded credentials")
             }
         }
         if (profile.mode == ConnectionMode.OPENVPN) {

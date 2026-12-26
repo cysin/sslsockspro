@@ -4,6 +4,7 @@ import io.github.cysin.sslsockspro.config.Endpoint
 import io.github.cysin.sslsockspro.config.StunnelDocument
 import io.github.cysin.sslsockspro.model.ConnectionMode
 import io.github.cysin.sslsockspro.model.TunnelProfile
+import io.github.cysin.sslsockspro.network.IpLiterals
 
 /** The servers a profile connects to directly over the physical network. */
 object Gateways {
@@ -20,9 +21,8 @@ object Gateways {
         if (profile.mode == ConnectionMode.OPENVPN && !profile.openVpnViaStunnel) addAll(OpenVpnDocument.remotes(profile.openVpnConfig))
     }
 
-    /** Literal syntax only; never resolves a name. */
-    fun isAddressLiteral(host: String): Boolean =
-        host.contains(':') || Regex("(?:\\d{1,3}\\.){3}\\d{1,3}").matches(host)
+    /** Strict canonical IPv4 or IPv6 literal syntax only; never resolves a name. */
+    fun isAddressLiteral(host: String): Boolean = IpLiterals.parse(host) != null
 
     /** Names resolved on the current network before connecting, which reveals
      * them to that network's resolver. Numeric addresses avoid the lookup. */

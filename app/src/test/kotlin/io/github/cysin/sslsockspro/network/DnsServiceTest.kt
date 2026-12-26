@@ -121,6 +121,74 @@ class DnsServiceTest {
         assertEquals(1, upstream.queries.size)
     }
 
+    @Test fun strictProxyModeNeverContactsAnyExternalResolver() {
+        val names = FakeDns(startCursor = 500)
+        val strictService = DnsService(upstream = null, DnsCache(), names, ipv6 = false)
+        // 63-char intermediate label must synthesize cleanly instead of failing regex.
+        val longLabel = "a".repeat(63)
+        val synthesized = resolve(strictService, query("sub.$longLabel.example.org", Type.A))
+        assertEquals(Rcode.NOERROR, synthesized.rcode)
+        val fakeIp = (synthesized.getSection(Section.ANSWER).single() as ARecord).address.hostAddress!!
+        assertTrue(fakeIp.startsWith("198.18."))
+        assertNotEquals("Randomized start cursor avoids sequential .1", "198.18.128.1", fakeIp)
+        assertEquals("sub.$longLabel.example.org", names.target(fakeIp))
+
+        // Non-address record types and special .arpa/.onion domains stay 100% local.
+        for (type in listOf(Type.MX, Type.TXT, Type.SRV, Type.HTTPS, Type.SVCB, Type.AAAA)) {
+            val reply = resolve(strictService, query("example.org", type))
+            assertEquals(Rcode.NOERROR, reply.rcode)
+            assertEquals(0, reply.getSection(Section.ANSWER).size)
+        }
+        for (special in listOf("_dns.resolver.arpa", "resolver.arpa", "ipv4only.arpa", "site.onion", "home.arpa", "local")) {
+            assertEquals(Rcode.NXDOMAIN, resolve(strictService, query(special, Type.A)).rcode)
+        }
+        // Public PTR in strict proxy mode returns empty NODATA locally without external leakage.
+        val publicPtr = resolve(strictService, query("1.1.1.1.in-addr.arpa", Type.PTR))
+        assertEquals(Rcode.NOERROR, publicPtr.rcode)
+        assertEquals(0, publicPtr.getSection(Section.ANSWER).size)
+    }
+
+    @Test fun blocksDdrOnionNat64PrivateReverseAndDnsRebinding() {
+        val rebinding = Upstream { raw ->
+            val msg = Message(raw)
+            val name = msg.question.name.toString(true)
+            val ip = when (name) {
+                "loopback.attacker.example" -> InetAddress.getByName("127.0.0.1")
+                "metadata.attacker.example" -> InetAddress.getByName("169.254.169.254")
+                "lan.attacker.example" -> InetAddress.getByName("192.168.1.1")
+                else -> InetAddress.getByName("192.0.2.55")
+            }
+            TunneledDns.response(msg, Rcode.NOERROR).apply {
+                addRecord(ARecord(msg.question.name, DClass.IN, 120, ip), Section.ANSWER)
+            }.toWire()
+        }
+        val cache = DnsCache()
+        val service = DnsService(rebinding, cache, null, ipv6 = true)
+        // RFC 9462 DDR (_dns.resolver.arpa), RFC 7050 (ipv4only.arpa), .onion, and NAT64 private reverse never hit upstream.
+        for (special in listOf(
+            "_dns.resolver.arpa" to Type.SVCB,
+            "ipv4only.arpa" to Type.A,
+            "hidden.onion" to Type.A,
+            "e.f.9.a.e.f.9.a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.b.9.f.f.4.6.0.0.ip6.arpa" to Type.PTR,
+        )) {
+            assertEquals(Rcode.NXDOMAIN, resolve(service, query(special.first, special.second)).rcode)
+        }
+        assertTrue(rebinding.queries.isEmpty())
+
+        // DNS rebinding responses are refused and never cached.
+        for (evil in listOf("loopback.attacker.example", "metadata.attacker.example", "lan.attacker.example")) {
+            assertEquals(Rcode.REFUSED, resolve(service, query(evil, Type.A)).rcode)
+        }
+        assertNull(cache.unambiguousDomain("127.0.0.1"))
+
+        // Legitimate global responses are cached and reverse-indexed unambiguously.
+        assertEquals(Rcode.NOERROR, resolve(service, query("api.example.org", Type.A)).rcode)
+        assertEquals("api.example.org", cache.unambiguousDomain("192.0.2.55"))
+        // If a second distinct domain shares the same anycast IP, unambiguousDomain returns null.
+        assertEquals(Rcode.NOERROR, resolve(service, query("cdn.example.org", Type.A)).rcode)
+        assertNull(cache.unambiguousDomain("192.0.2.55"))
+    }
+
     @Test fun exhaustedSyntheticRangesReuseTheLeastRecentlyUsedAddress() {
         var now = 0L
         val names = FakeDns(capacity = 2, clock = { now })

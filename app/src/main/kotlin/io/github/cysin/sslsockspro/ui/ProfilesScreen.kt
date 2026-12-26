@@ -19,8 +19,9 @@ internal fun ProfilesScreen(ui: MainViewModel, padding: PaddingValues, onDelete:
         contentPadding = PaddingValues(bottom = 100.dp, top = 12.dp)) {
         if (ui.backup.profiles.isEmpty()) item { Text("No profiles yet. Import your stunnel client package or create a profile.") }
         items(ui.backup.profiles, key = { it.id }) { profile ->
-            // Active profiles are immutable until disconnected.
-            val editable = status.profileId != profile.id || !status.running
+            // Editing an active profile hot-reloads the tunnel atomically;
+            // only deletion is blocked while the profile is currently running.
+            val deletable = status.profileId != profile.id || !status.running
             ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(profile.name, style = MaterialTheme.typography.titleLarge)
                 Text(modeLabel(profile.mode))
@@ -36,8 +37,8 @@ internal fun ProfilesScreen(ui: MainViewModel, padding: PaddingValues, onDelete:
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { ui.select(profile.id) { ui.page = 0 } }) { Text("Select") }
-                    TextButton(enabled = editable, onClick = { ui.editor = profile }) { Text("Edit") }
-                    TextButton(enabled = editable, onClick = { onDelete(profile) }) { Text("Delete") }
+                    TextButton(onClick = { ui.editor = profile }) { Text("Edit") }
+                    TextButton(enabled = deletable, onClick = { onDelete(profile) }) { Text("Delete") }
                 }
             } }
         }

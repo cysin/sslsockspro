@@ -50,17 +50,33 @@ internal fun StatusScreen(ui: MainViewModel, padding: PaddingValues, onConnect: 
             if (status.running && status.startedAt > 0) ConnectedFor(status.startedAt)
             val notice by TunnelState.notice.collectAsStateWithLifecycle()
             if (status.running) notice?.let { Text(it, color = MaterialTheme.colorScheme.tertiary) }
-            if (displayedProfile?.mode == ConnectionMode.PROXY_VPN) Text(
-                if (displayedProfile.proxyIpv6) "IPv4 and IPv6 destinations enabled" else "IPv4 destinations; IPv6 blocked")
+            if (displayedProfile?.mode == ConnectionMode.PROXY_VPN) {
+                Text(if (displayedProfile.proxyIpv6) "IPv4 and IPv6 destinations enabled" else "IPv4 destinations; IPv6 blocked")
+                Text(
+                    if (displayedProfile.dnsMode == io.github.cysin.sslsockspro.model.DnsMode.PROXY)
+                        "DNS: Strict proxy-side FakeIP (zero third-party DNS)"
+                    else if (displayedProfile.recoverDomainsInDoh)
+                        "DNS: Tunneled real exit IPs + SNI domain recovery"
+                    else "DNS: Tunneled encrypted DNS (real exit IPs)",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             if (displayedProfile != null) {
                 Text(displayedProfile.name, style = MaterialTheme.typography.titleMedium)
                 Text(modeLabel(displayedProfile.mode), style = MaterialTheme.typography.bodyMedium)
                 if (!active && backup.profiles.size > 1) ProfileSelector(backup.profiles) { id -> ui.select(id) }
             } else Text("Import a client package with its certificates to get started.")
-            Button(onClick = { if (active) ConnectionService.stop(context) else selected?.let(onConnect) },
-                enabled = !status.alwaysOn && status.stage != ConnectionStage.STOPPING && (active || selected != null),
+            val canRetryAlwaysOn = status.alwaysOn && status.stage == ConnectionStage.ERROR && displayedProfile != null
+            Button(onClick = {
+                if (canRetryAlwaysOn) displayedProfile?.let { ConnectionService.start(context, it) }
+                else if (active) ConnectionService.stop(context)
+                else selected?.let(onConnect)
+            },
+                enabled = canRetryAlwaysOn || (!status.alwaysOn && status.stage != ConnectionStage.STOPPING && (active || selected != null)),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                Text(if (status.alwaysOn) "Controlled by Android always-on VPN" else if (status.stage == ConnectionStage.STOPPING) "Disconnecting…"
+                Text(if (canRetryAlwaysOn) "Retry connection"
+                    else if (status.alwaysOn) "Controlled by Android always-on VPN"
+                    else if (status.stage == ConnectionStage.STOPPING) "Disconnecting…"
                     else if (active) "Disconnect" else "Connect")
             }
             if (selected == null) OutlinedButton(onClick = onImport, modifier = Modifier.fillMaxWidth()) { Text("Import client package") }
@@ -74,8 +90,16 @@ internal fun StatusScreen(ui: MainViewModel, padding: PaddingValues, onConnect: 
             if (Gateways.lookedUpNames(displayedProfile).isNotEmpty()) Text(
                 "This profile's server name is looked up on your current network before connecting. Use an IP address in the profile to avoid revealing it.",
                 style = MaterialTheme.typography.bodySmall)
-            if (displayedProfile.includedApps.isNotEmpty()) Text("Coverage: ${displayedProfile.includedApps.size} selected " +
-                (if (displayedProfile.includedApps.size == 1) "app." else "apps.") + " Android block-without-VPN settings may block other apps.")
+            if (displayedProfile.includedApps.isNotEmpty()) {
+                val installedCount = remember(displayedProfile.includedApps, status.stage) {
+                    displayedProfile.includedApps.count { pkg ->
+                        runCatching { context.packageManager.getApplicationInfo(pkg, android.content.pm.PackageManager.ApplicationInfoFlags.of(0)) }.isSuccess
+                    }
+                }
+                Text("Coverage: $installedCount of ${displayedProfile.includedApps.size} selected " +
+                    (if (displayedProfile.includedApps.size == 1) "app" else "apps") +
+                    " installed and routed. Unselected apps bypass the VPN completely.")
+            }
             ui.certificates[displayedProfile.id].orEmpty().filter { it.clientIdentity }.minByOrNull { it.expires }?.let { certificate ->
                 val days = (certificate.expires - System.currentTimeMillis()) / 86_400_000
                 if (days < 30) Text("Client certificate expires ${date(certificate.expires)}. Import its replacement before expiry.", color = MaterialTheme.colorScheme.error)
@@ -95,9 +119,17 @@ internal fun StatusScreen(ui: MainViewModel, padding: PaddingValues, onConnect: 
                     runCatching { context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(true)
                 }
                 if (status.running && status.lockdownEnabled) {
-                    Text("System lockdown active: traffic is blocked if the app stops.", style = MaterialTheme.typography.bodySmall)
+                    Text(if (displayedProfile.includedApps.isEmpty())
+                        "System lockdown active: all traffic is blocked if the app stops."
+                        else "System lockdown is ON in per-app mode: unselected apps in this Android User are blocked from using the internet.",
+                        style = MaterialTheme.typography.bodySmall)
+                } else if (displayedProfile.includedApps.isNotEmpty()) {
+                    Text(if (status.alwaysOn)
+                        "Per-app Always-on VPN active: selected apps are fail-closed via blocking TUN while unselected apps use normal internet."
+                        else "Tip for hands-free per-app VPN: enable 'Always-on VPN' in Android VPN settings and leave 'Block connections without VPN' OFF so unselected apps continue working normally.",
+                        style = MaterialTheme.typography.bodySmall)
                 } else {
-                    Text("Always-on VPN lockdown (Block connections without VPN) is off. Enable it in Android VPN settings to block direct IP/DNS leaks if this app stops or restarts.",
+                    Text("Full-user VPN without system lockdown: enable 'Always-on VPN' + 'Block connections without VPN' in Android VPN settings to block leaks if this app is force-stopped.",
                         color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
                 if (!batteryUnrestricted) {
@@ -114,8 +146,8 @@ internal fun StatusScreen(ui: MainViewModel, padding: PaddingValues, onConnect: 
             Text("This hotspot requires sign-in. Finish sign-in before connecting; the app will not bypass a blocked VPN.", color = MaterialTheme.colorScheme.error)
             OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }) { Text("Open Wi-Fi sign-in settings") }
         }
-        if (network.strictPrivateDns && selected?.mode == ConnectionMode.PROXY_VPN) Text(
-            "Set Android Private DNS to Automatic or Off. This VPN supplies DNS-over-HTTPS through your tunnel and never falls back to direct DNS.",
+        if (network.strictPrivateDns && displayedProfile?.mode != ConnectionMode.LOCAL_PROXY) Text(
+            "Set Android Private DNS to Automatic or Off. Strict Private DNS hijacks or breaks VPN DNS lookups across Proxy VPN and OpenVPN.",
             color = MaterialTheme.colorScheme.error)
         OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }) { Text("Always-on and block-without-VPN settings") }
         OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }) { Text("Battery unrestricted settings") }

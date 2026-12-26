@@ -29,10 +29,14 @@ data class TunnelProfile(
     val openVpnPassword: String = "",
     val openVpnKeyPassphrase: String = "",
     val includedApps: List<String> = emptyList(),
-    val dnsEndpoint: String = "https://cloudflare-dns.com/dns-query",
+    val dnsEndpoint: String = "https://1.1.1.1/dns-query",
     val proxyIpv6: Boolean = false,
     val suppressServiceBindings: Boolean = true,
     val dnsMode: DnsMode = DnsMode.DOH,
+    /** In DOH mode, apps still receive real exit-region DNS IPs while the relay
+     * recovers the domain name (via reverse DNS cache + passive TLS SNI / HTTP
+     * Host) for upstream proxies that require or prefer hostname targets. */
+    val recoverDomainsInDoh: Boolean = false,
     /** Optional credentials for the HTTP CONNECT or SOCKS5 backend. */
     val proxyUsername: String = "",
     val proxyPassword: String = "",

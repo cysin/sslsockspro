@@ -467,4 +467,89 @@ class SocksRelayTest {
             }
         }
     }
+
+    @Test(timeout = 15000) fun httpConnectPinsAllowedTargetsAndBlocksMetadataSsrf() {
+        HttpBackend().use { backend ->
+            SocksRelay(
+                backend.endpoint,
+                ProxyKind.HTTP_CONNECT,
+                allowHttpTarget = { host, port -> host == "1.1.1.1" && port == 443 },
+            ) { _, _ -> error("DNS was not requested") }.use { relay ->
+                val auth = java.util.Base64.getEncoder().encodeToString("${relay.username}:${relay.password}".toByteArray())
+                // SSRF attempt to cloud metadata via HTTP CONNECT is rejected with 403.
+                Socket("127.0.0.1", relay.port).use { socket ->
+                    socket.soTimeout = 5000
+                    socket.getOutputStream().write("CONNECT 169.254.169.254:80 HTTP/1.1\r\nProxy-Authorization: Basic $auth\r\n\r\n".toByteArray())
+                    val reply = socket.getInputStream().readBytes().toString(Charsets.US_ASCII)
+                    assertTrue(reply.startsWith("HTTP/1.1 403 "))
+                }
+                assertEquals(0, backend.connections.get())
+                // Pinned DNS target succeeds.
+                Socket("127.0.0.1", relay.port).use { socket ->
+                    socket.soTimeout = 5000
+                    socket.getOutputStream().write("CONNECT 1.1.1.1:443 HTTP/1.1\r\nProxy-Authorization: Basic $auth\r\n\r\n".toByteArray())
+                    val input = socket.getInputStream()
+                    val header = StringBuilder()
+                    while (!header.endsWith("\r\n\r\n")) header.append(input.read().toChar())
+                    assertTrue(header.startsWith("HTTP/1.1 200 "))
+                }
+                assertEquals(1, backend.connections.get())
+            }
+        }
+    }
+
+    @Test(timeout = 15000) fun passiveTlsSniRecoveryForwardsHostnameWhilePreservingClientHello() {
+        val hostBytes = "api.example.org".toByteArray(Charsets.US_ASCII)
+        // Construct a minimal valid TLS 1.3 ClientHello with server_name = api.example.org.
+        val sniExt = java.io.ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeShort(0x0000) // server_name extension
+                writeShort(hostBytes.size + 5)
+                writeShort(hostBytes.size + 3)
+                writeByte(0x00) // host_name
+                writeShort(hostBytes.size)
+                write(hostBytes)
+            }
+        }.toByteArray()
+        val helloBody = java.io.ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeShort(0x0303) // legacy_version
+                write(ByteArray(32) { 0x42 }) // random
+                writeByte(0) // session_id len
+                writeShort(2); writeShort(0x1301) // TLS_AES_128_GCM_SHA256
+                writeByte(1); writeByte(0) // null compression
+                writeShort(sniExt.size); write(sniExt)
+            }
+        }.toByteArray()
+        val clientHello = java.io.ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeByte(0x16); writeShort(0x0301); writeShort(helloBody.size + 4)
+                writeByte(0x01); writeByte(0); writeShort(helloBody.size)
+                write(helloBody)
+            }
+        }.toByteArray()
+        assertEquals("api.example.org", SocksRelay.extractSniOrHttpHost(clientHello, 443))
+
+        HttpBackend().use { backend ->
+            SocksRelay(
+                backend.endpoint,
+                ProxyKind.HTTP_CONNECT,
+                recoverDomainFromSni = true,
+            ) { _, _ -> error("DNS was not requested") }.use { relay ->
+                authenticated(relay).use { socket ->
+                    val out = DataOutputStream(socket.getOutputStream())
+                    // Connect to real IPv4 literal 192.0.2.10:443 (simulating DoH real-IP answer).
+                    out.write(byteArrayOf(5, 1, 0, 1, 192.toByte(), 0, 2, 10)); out.writeShort(443); out.flush()
+                    val din = DataInputStream(socket.getInputStream())
+                    assertEquals(0, ByteArray(10).also(din::readFully)[1].toInt())
+                    out.write(clientHello); out.flush()
+                    val echoed = ByteArray(clientHello.size).also(din::readFully)
+                    assertArrayEquals(clientHello, echoed)
+                }
+                val upstreamConnect = backend.headers.poll(5, TimeUnit.SECONDS)!!
+                assertTrue("Expected upstream CONNECT with recovered SNI hostname, got: $upstreamConnect",
+                    upstreamConnect.startsWith("CONNECT api.example.org:443 HTTP/1.1\r\n"))
+            }
+        }
+    }
 }

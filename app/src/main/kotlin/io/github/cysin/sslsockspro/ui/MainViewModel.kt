@@ -119,9 +119,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // An edited configuration or credential set is no longer what the operator signed.
         val stored = backup.profiles.firstOrNull { it.id == profile.id }
         val signed = stored != null && stored.config == profile.config && stored.openVpnConfig == profile.openVpnConfig && stored.files == profile.files
-        val saved = if (signed) profile else profile.copy(operatorKeyFingerprint = "")
-        withContext(Dispatchers.IO) { store.save(runCatching { KeystoreKeys.migrate(saved) }.getOrDefault(saved)) }
+        val updated = (if (signed) profile else profile.copy(operatorKeyFingerprint = ""))
+            .copy(modifiedAt = System.currentTimeMillis())
+        val finalSaved = withContext(Dispatchers.IO) {
+            val migrated = runCatching { KeystoreKeys.migrate(updated) }.getOrDefault(updated)
+            store.save(migrated)
+            migrated
+        }
         editor = null
+        val live = io.github.cysin.sslsockspro.service.TunnelState.status.value
+        if (live.running && live.profileId == finalSaved.id) {
+            // Atomically hot-swap TUN coverage and restart the engine session
+            // without requiring Always-on VPN users to toggle system settings.
+            io.github.cysin.sslsockspro.service.ConnectionService.start(getApplication(), finalSaved)
+        }
         refresh()
     }
 

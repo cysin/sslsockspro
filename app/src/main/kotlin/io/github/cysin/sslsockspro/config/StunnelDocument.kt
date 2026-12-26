@@ -93,7 +93,7 @@ class StunnelDocument private constructor(val lines: List<ConfigLine>) {
         validate()
         require(listeners.keys.all { it in sections } && listeners.values.all { it.host == "127.0.0.1" })
         require(onlySection == null || onlySection in sections)
-        val output = StringBuilder("foreground = yes\nsyslog = no\ndebug = warning\npid = $runtimeDirectory/stunnel.pid\noutput = $runtimeDirectory/stunnel.log\n")
+        val output = StringBuilder("foreground = yes\nsyslog = no\ndebug = warning\npid = $runtimeDirectory/stunnel.pid\n")
         for (line in lines) {
             if (onlySection != null && line.section != null && line.section != onlySection) continue
             val override = line.section?.let(listeners::get)

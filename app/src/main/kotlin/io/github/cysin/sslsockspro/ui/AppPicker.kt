@@ -1,7 +1,10 @@
 package io.github.cysin.sslsockspro.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.Process
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,46 +22,65 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-private class AppEntry(val packageName: String, val label: String, val icon: ImageBitmap?)
+private class AppEntry(val packageName: String, val label: String, val icon: ImageBitmap?, val isSystem: Boolean)
 
-/** Chooses the apps routed through the VPN. Apps load off the main thread.
- * Without QUERY_ALL_PACKAGES only apps with a launcher icon are visible to
- * this app, and Android can route only packages this app can see. */
+private val PINNED_COMPANIONS = setOf(
+    "com.android.providers.downloads",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.android.vending",
+)
+
+/** Chooses the apps routed through the VPN. Apps load off the main thread. */
 @Composable
 internal fun AppPicker(selected: List<String>, onChange: (List<String>) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val apps by produceState<List<AppEntry>?>(null) {
         value = withContext(Dispatchers.IO) {
             val manager = context.packageManager
-            val launcher = manager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), PackageManager.ResolveInfoFlags.of(0))
-                .distinctBy { it.activityInfo.packageName }
-                .filter { it.activityInfo.packageName != context.packageName }
-                .map { info ->
-                    val icon = runCatching { info.loadIcon(manager).toBitmap(96, 96).asImageBitmap() }.getOrNull()
-                    AppEntry(info.activityInfo.packageName, info.loadLabel(manager).toString(), icon)
+            val launcherNames = manager.queryIntentActivities(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
+                PackageManager.ResolveInfoFlags.of(0),
+            ).map { it.activityInfo.packageName }.toSet()
+            val installed = runCatching {
+                manager.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+            }.getOrDefault(emptyList())
+            if (installed.isNotEmpty()) {
+                installed.filter { ai ->
+                    ai.packageName != context.packageName &&
+                        (ai.uid >= Process.FIRST_APPLICATION_UID || ai.packageName in PINNED_COMPANIONS ||
+                            manager.checkPermission(Manifest.permission.INTERNET, ai.packageName) == PackageManager.PERMISSION_GRANTED)
+                }.distinctBy { it.packageName }.map { ai ->
+                    val systemOnly = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                        (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0 &&
+                        ai.packageName !in launcherNames
+                    val icon = runCatching { manager.getApplicationIcon(ai).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+                    AppEntry(ai.packageName, manager.getApplicationLabel(ai).toString(), icon, isSystem = systemOnly)
                 }
-            val launcherNames = launcher.map { it.packageName }.toSet()
-            val companions = listOf("com.android.providers.downloads", "com.google.android.gms", "com.android.vending")
-                .filter { it !in launcherNames && it != context.packageName }
-                .mapNotNull { pkg ->
+            } else {
+                launcherNames.filter { it != context.packageName }.mapNotNull { pkg ->
                     runCatching {
                         val ai = manager.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
                         val icon = runCatching { manager.getApplicationIcon(ai).toBitmap(96, 96).asImageBitmap() }.getOrNull()
-                        AppEntry(pkg, manager.getApplicationLabel(ai).toString(), icon)
+                        AppEntry(pkg, manager.getApplicationLabel(ai).toString(), icon, isSystem = false)
                     }.getOrNull()
                 }
-            launcher + companions
+            }
         }
     }
     var query by remember { mutableStateOf("") }
+    var showSystem by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf("") }
     var manualError by remember { mutableStateOf<String?>(null) }
     val chosen = selected.toSet()
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Choose VPN coverage") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = { onChange(emptyList()); onDismiss() }) { Text("Route all apps (recommended for zero leaks)") }
-            if (selected.isNotEmpty() && "com.android.providers.downloads" !in selected) {
-                Text("Per-app mode: apps using Android DownloadManager or Google Play Services may send companion traffic outside the VPN unless those system packages are also selected.",
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { onChange(emptyList()); onDismiss() }) { Text("Route all apps") }
+                FilterChip(selected = showSystem, onClick = { showSystem = !showSystem }, label = { Text("System apps") })
+            }
+            if (selected.isNotEmpty() && ("com.android.providers.downloads" !in selected || "com.google.android.gms" !in selected)) {
+                Text("Per-app mode: apps using Android DownloadManager or Google Play Services send companion traffic outside the VPN unless those system packages are also selected (recommended in isolated secondary users).",
                     color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodySmall)
             }
             SecureTextField(query, { query = it }, "Search apps", Modifier.fillMaxWidth())
@@ -67,10 +89,18 @@ internal fun AppPicker(selected: List<String>, onChange: (List<String>) -> Unit,
             else {
                 val known = list.map { it.packageName }.toSet()
                 val needle = query.trim().lowercase(Locale.ROOT)
-                val choices = (list + chosen.filterNot { it in known }.map { AppEntry(it, it, null) })
-                    .filter { needle.isEmpty() || it.label.lowercase(Locale.ROOT).contains(needle) || it.packageName.contains(needle) }
-                    .sortedWith(compareByDescending<AppEntry> { it.packageName in chosen }.thenBy { it.label.lowercase(Locale.ROOT) }.thenBy { it.packageName })
-                LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                val choices = (list + chosen.filterNot { it in known }.map { AppEntry(it, "$it (not installed)", null, isSystem = false) })
+                    .filter { entry ->
+                        (showSystem || !entry.isSystem || entry.packageName in chosen || entry.packageName in PINNED_COMPANIONS) &&
+                            (needle.isEmpty() || entry.label.lowercase(Locale.ROOT).contains(needle) || entry.packageName.lowercase(Locale.ROOT).contains(needle))
+                    }
+                    .sortedWith(
+                        compareByDescending<AppEntry> { it.packageName in chosen }
+                            .thenByDescending { it.packageName in PINNED_COMPANIONS }
+                            .thenBy { it.label.lowercase(Locale.ROOT) }
+                            .thenBy { it.packageName }
+                    )
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
                     items(choices, key = { it.packageName }) { app ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(app.packageName in chosen, { enabled ->
@@ -90,8 +120,6 @@ internal fun AppPicker(selected: List<String>, onChange: (List<String>) -> Unit,
                     manualError = when {
                         !Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+").matches(name) -> "Enter a package name such as org.example.app"
                         name == context.packageName -> "This app is always covered when it needs to be."
-                        runCatching { context.packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)) }.isFailure ->
-                            "Android does not let this app see that package, so it cannot be routed. Apps with a launcher icon are listed above."
                         else -> null
                     }
                     if (manualError == null) { onChange((selected + name).distinct()); manual = "" }

@@ -110,13 +110,28 @@ class TunneledDnsTest {
 
     @Test fun validatesHttpsTlsAndTcpDnsEndpoints() {
         assertTrue(TunneledDns.isValidEndpoint("https://cloudflare-dns.com/dns-query"))
+        assertTrue(TunneledDns.isValidEndpoint("https://1.1.1.1/dns-query"))
         assertTrue(TunneledDns.isValidEndpoint("tls://dns.quad9.net"))
         assertTrue(TunneledDns.isValidEndpoint("tls://1.1.1.1:853"))
+        assertTrue(TunneledDns.isValidEndpoint("tls://[2606:4700:4700::1111]"))
+        assertTrue(TunneledDns.isValidEndpoint("tls://[2606:4700:4700::1111]:853"))
         assertTrue(TunneledDns.isValidEndpoint("tcp://127.0.0.1:53"))
+        assertTrue(TunneledDns.isValidEndpoint("tcp://127.0.0.1"))
         assertTrue(TunneledDns.isValidEndpoint("tcp://[::1]:53"))
+        assertTrue(TunneledDns.isValidEndpoint("tcp://[::1]"))
+        assertTrue(TunneledDns.isValidEndpoint("tcp://10.0.0.1:53"))
         assertFalse(TunneledDns.isValidEndpoint("http://cloudflare-dns.com/dns-query"))
         assertFalse(TunneledDns.isValidEndpoint("https://user:pass@dns.example/dns-query"))
+        assertFalse(TunneledDns.isValidEndpoint("https://169.254.169.254/dns-query"))
+        assertFalse(TunneledDns.isValidEndpoint("https://127.0.0.1/dns-query"))
+        assertFalse(TunneledDns.isValidEndpoint("https://metadata.google.internal/dns-query"))
         assertFalse(TunneledDns.isValidEndpoint("tls://user@dns.example"))
+        assertFalse(TunneledDns.isValidEndpoint("tls://1.1.1.1/dns-query"))
+        assertFalse(TunneledDns.isValidEndpoint("tls://dns.quad9.net?x=1"))
+        assertFalse(TunneledDns.isValidEndpoint("tls://169.254.169.254:853"))
+        assertFalse(TunneledDns.isValidEndpoint("tcp://8.8.8.8:53"))
+        assertFalse(TunneledDns.isValidEndpoint("tcp://dns.google:53"))
+        assertFalse(TunneledDns.isValidEndpoint("tcp://169.254.169.254:53"))
         assertFalse(TunneledDns.isValidEndpoint("udp://1.1.1.1:53"))
     }
 

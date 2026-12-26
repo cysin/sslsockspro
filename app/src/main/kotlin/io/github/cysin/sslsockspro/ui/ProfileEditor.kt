@@ -47,6 +47,11 @@ internal fun ProfileEditor(profile: TunnelProfile, onChange: (TunnelProfile) -> 
             require(profile.name.isNotBlank()) { "Profile name is required" }
             if (profile.mode != ConnectionMode.OPENVPN || profile.openVpnViaStunnel) document?.validate() ?: error("Add a stunnel client configuration")
             if (profile.mode == ConnectionMode.OPENVPN) OpenVpnDocument.validate(profile.openVpnConfig)
+            if (profile.mode == ConnectionMode.PROXY_VPN && profile.dnsMode == DnsMode.DOH) {
+                require(io.github.cysin.sslsockspro.network.TunneledDns.isValidEndpoint(profile.dnsEndpoint)) {
+                    "Enter a valid https://, tls://host[:853], or proxy-local tcp://ip[:53] DNS endpoint"
+                }
+            }
             onSave(profile)
         } catch (failure: Exception) { validation = failure.message ?: "Configuration is incomplete" }
     }
@@ -143,22 +148,31 @@ internal fun ProfileEditor(profile: TunnelProfile, onChange: (TunnelProfile) -> 
                     if (profile.mode == ConnectionMode.PROXY_VPN) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(profile.dnsMode == DnsMode.PROXY, { onChange(profile.copy(dnsMode = if (it) DnsMode.PROXY else DnsMode.DOH)) })
-                            Text("Resolve names at the proxy server")
+                            Text("Resolve names at the proxy server (FakeIP)")
                         }
-                        Text(if (profile.dnsMode == DnsMode.PROXY) "Apps receive placeholder addresses (198.18.128.0/17) and your proxy resolves names without third-party DoH health probes. " +
-                            "Note: apps can see placeholder destination IPs; for real public IPs without third-party DoH, turn this off and use tls:// or a proxy-local tcp:// resolver below."
-                            else "Apps receive real public IPs via tunneled DNS (https:// DoH, tls:// DoT, or proxy-local tcp://). Local/private LAN and reverse-DNS queries are blocked locally.",
+                        Text(if (profile.dnsMode == DnsMode.PROXY)
+                            "Strict zero third-party DNS: apps receive placeholder addresses (198.18.128.0/17), non-address DNS records are answered locally, and zero queries ever go to external DoH servers. " +
+                                "Note: for anti-detection stealth where apps must see real public CDN IPs, leave this unchecked."
+                            else "Recommended for stealth: apps receive real exit-region IPs via tunneled DNS (https:// DoH, tls:// DoT, or proxy-local tcp://). Local/private LAN, DDR (_dns.resolver.arpa), .onion, and DNS-rebinding answers are blocked.",
                             style = MaterialTheme.typography.bodySmall)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(profile.proxyIpv6, { onChange(profile.copy(proxyIpv6 = it)) }); Text("Enable IPv6 destinations")
                         }
                         Text("Enable only when the proxy exit can reach IPv6 sites. When disabled, Android blocks IPv6 and apps use IPv4; there is no direct IPv6 fallback.")
-                        SecureTextField(profile.dnsEndpoint, { onChange(profile.copy(dnsEndpoint = it)) }, "Tunneled DNS endpoint (https://, tls://, or tcp://)", Modifier.fillMaxWidth(),
-                            error = if (io.github.cysin.sslsockspro.network.TunneledDns.isValidEndpoint(profile.dnsEndpoint)) null else "Use https://, tls://host[:853], or tcp://ip[:53] without credentials")
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(profile.suppressServiceBindings, { onChange(profile.copy(suppressServiceBindings = it)) }); Text("Suppress DNS SVCB/HTTPS (64/65)")
+                        if (profile.dnsMode == DnsMode.DOH) {
+                            SecureTextField(profile.dnsEndpoint, { onChange(profile.copy(dnsEndpoint = it)) }, "Tunneled DNS endpoint (https://, tls://, or tcp://)", Modifier.fillMaxWidth(),
+                                error = if (io.github.cysin.sslsockspro.network.TunneledDns.isValidEndpoint(profile.dnsEndpoint)) null else "Use global https:// or tls://host[:853], or proxy-local tcp://ip[:53]")
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(profile.suppressServiceBindings, { onChange(profile.copy(suppressServiceBindings = it)) }); Text("Suppress DNS SVCB/HTTPS (64/65)")
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(profile.recoverDomainsInDoh, { onChange(profile.copy(recoverDomainsInDoh = it)) })
+                                Text("Recover domain names for upstream proxy (SNI + DNS cache)")
+                            }
+                            Text("Optional: keeps real DNS IPs inside apps while recovering hostnames from TLS SNI / DNS cache for upstream proxies that require domain targets.",
+                                style = MaterialTheme.typography.bodySmall)
                         }
-                        Text("All DNS uses this tunnel; TCP 853 DoT, mDNS, private/LAN IP targets, and non-DNS UDP (including QUIC) are blocked. Set Android Private DNS to Automatic or Off.")
+                        Text("All DNS uses this tunnel; TCP 853 DoT, mDNS, private/LAN/metadata IP targets, and non-DNS UDP (including QUIC) are blocked. Set Android Private DNS to Automatic or Off.")
                     }
                     validation?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Button(onClick = ::save, modifier = Modifier.fillMaxWidth()) { Text("Save profile") }

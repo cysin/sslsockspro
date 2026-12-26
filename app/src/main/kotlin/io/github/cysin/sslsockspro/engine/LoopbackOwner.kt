@@ -59,6 +59,6 @@ class LoopbackOwner(context: Context) {
     }
 
     companion object {
-        private val availability = LoopbackOwnerProbe()
+        private val availability = LoopbackOwnerProbe(timeoutMillis = 5_000)
     }
 }

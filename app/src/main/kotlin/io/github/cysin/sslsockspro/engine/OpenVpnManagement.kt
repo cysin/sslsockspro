@@ -200,8 +200,12 @@ class OpenVpnManagement(
             }
             "IFCONFIG" -> {
                 val fields = extra.split(' ')
-                require(fields.size >= 4 && fields[0].matches(Regex("[0-9.]+")))
-                val prefix = if (fields[3] == "subnet") InetAddress.getByName(fields[1]).address.sumOf { Integer.bitCount(it.toInt() and 255) } else 32
+                require(fields.size >= 4 && io.github.cysin.sslsockspro.network.IpLiterals.parseIpv4(fields[0]) != null)
+                val prefix = if (fields[3] == "subnet") {
+                    val mask = io.github.cysin.sslsockspro.network.IpLiterals.parseIpv4(fields[1])
+                        ?: throw IllegalArgumentException("Invalid OpenVPN subnet mask")
+                    mask.sumOf { Integer.bitCount(it.toInt() and 255) }
+                } else 32
                 network.put("ipv4", fields[0]).put("prefix", prefix).put("mtu", fields[2].toInt())
             }
             "IFCONFIG6" -> {

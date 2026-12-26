@@ -2,9 +2,11 @@ package io.github.cysin.sslsockspro.service
 
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
@@ -19,6 +21,7 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.service.quicksettings.TileService
+import android.system.Os
 import io.github.cysin.sslsockspro.R
 import io.github.cysin.sslsockspro.TunnelApplication
 import io.github.cysin.sslsockspro.config.GatewayPlan
@@ -32,6 +35,7 @@ import io.github.cysin.sslsockspro.model.AppSettings
 import io.github.cysin.sslsockspro.model.ConnectionMode
 import io.github.cysin.sslsockspro.model.ConnectionStatus
 import io.github.cysin.sslsockspro.model.TunnelProfile
+import io.github.cysin.sslsockspro.network.IpLiterals
 import io.github.cysin.sslsockspro.privacy.Redactor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +44,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.IOException
+import java.net.InetSocketAddress
 
 /** The TUN owner contains no third-party native code. Native engine failure
  * leaves the interface open and blocking until recovery or an explicit stop.
@@ -57,18 +63,35 @@ class ConnectionService : VpnService(), TunnelPlatform {
     private var bound = false
     @Volatile private var underlying: Network? = null
     private var registered = false
+    private var packageReceiverRegistered = false
     private val localBinder = object : Binder() { }
     private val callback = object : IEngineCallback.Stub() {
         override fun protectSocket(socket: ParcelFileDescriptor, sessionId: String): Boolean {
             return socket.use {
                 if (!controller.accepts(sessionId) || Binder.getCallingUid() != Process.myUid()) return@use false
                 try {
+                    // OpenVPN's management_callback_network_change(samenetwork) can pass its
+                    // 127.0.0.1 loopback relay socket via PROTECTFD; never bind loopback to wlan0.
+                    val loopbackPeer = runCatching {
+                        (Os.getpeername(it.fileDescriptor) as? InetSocketAddress)?.address?.isLoopbackAddress == true
+                    }.getOrDefault(false)
+                    if (loopbackPeer) return@use true
                     if (controller.profile?.mode != ConnectionMode.LOCAL_PROXY) {
-                        val network = underlying ?: return@use false
                         if (!protect(it.fd)) return@use false
-                        network.bindSocket(it.fileDescriptor)
+                        val primary = underlying ?: (physicalNetwork()?.key as? Network)?.also { fresh -> underlying = fresh }
+                            ?: return@use false
+                        try {
+                            primary.bindSocket(it.fileDescriptor)
+                        } catch (_: IOException) {
+                            // During the 2s settle debounce after Wi-Fi drops, underlying may be dead;
+                            // retry once against the current live physical network.
+                            val fallback = (physicalNetwork()?.key as? Network)?.takeIf { n -> n != primary }
+                                ?.also { fresh -> underlying = fresh } ?: return@use false
+                            fallback.bindSocket(it.fileDescriptor)
+                        }
                     } else {
-                        underlying?.bindSocket(it.fileDescriptor)
+                        val current = underlying ?: (physicalNetwork()?.key as? Network)?.also { fresh -> underlying = fresh }
+                        current?.bindSocket(it.fileDescriptor)
                     }
                     true
                 } catch (_: Exception) { false }
@@ -111,15 +134,37 @@ class ConnectionService : VpnService(), TunnelPlatform {
     }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { networkChanged() }
-        override fun onLost(network: Network) { networkChanged() }
+        override fun onLost(network: Network) {
+            if (underlying == network) underlying = physicalNetwork()?.key as? Network
+            networkChanged()
+        }
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) { networkChanged() }
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) { networkChanged() }
+    }
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+            if (replacing && intent.action == Intent.ACTION_PACKAGE_REMOVED) return
+            if (pkg in controller.profile?.includedApps.orEmpty()) {
+                scope.launch { controller.packageCoverageChanged() }
+            }
+        }
     }
 
     private fun networkChanged() { scope.launch { controller.networkChanged() } }
 
     override fun onCreate() {
         super.onCreate()
+        if (!packageReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addDataScheme("package")
+            }
+            registerReceiver(packageReceiver, filter)
+            packageReceiverRegistered = true
+        }
         // Traffic counters cost wakeups; the worker reports them only while
         // the app is on screen.
         scope.launch { TunnelState.testRequests.collect { testConnection() } }
@@ -178,6 +223,10 @@ class ConnectionService : VpnService(), TunnelPlatform {
     override fun onDestroy() {
         controller.destroyed()
         if (registered) runCatching { manager.unregisterNetworkCallback(networkCallback) }
+        if (packageReceiverRegistered) {
+            runCatching { unregisterReceiver(packageReceiver) }
+            packageReceiverRegistered = false
+        }
         scope.cancel(); super.onDestroy()
     }
 
@@ -228,29 +277,41 @@ class ConnectionService : VpnService(), TunnelPlatform {
             listOf(capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), captive, properties).hashCode(),
             captivePortal = captive, strictPrivateDns = !properties?.privateDnsServerName.isNullOrBlank())
     }
-    override fun bindSocketsTo(network: NetworkSnapshot?) { underlying = network?.key as Network? }
+    override fun bindSocketsTo(network: NetworkSnapshot?) { underlying = network?.key as? Network }
     override fun advertise(network: NetworkSnapshot?) {
-        setUnderlyingNetworks(if (network == null) emptyArray() else arrayOf(network.key as Network))
+        if (tun != null) {
+            setUnderlyingNetworks(if (network == null) emptyArray() else arrayOf(network.key as Network))
+        }
     }
     override suspend fun resolveGateways(profile: TunnelProfile, network: NetworkSnapshot): GatewayPlan = withContext(Dispatchers.IO) {
+        val strictNumeric = store.settings().strictNumericGateways
         val endpoints = Gateways.endpoints(profile)
-        GatewayPlan.create(endpoints) { host -> (network.key as Network).getAllByName(host).map { it.hostAddress!! } }
-            .also { plan ->
-                // OpenVPN servers reached through stunnel are named only in its logs.
-                val carried = if (profile.mode == ConnectionMode.OPENVPN && profile.openVpnViaStunnel)
-                    OpenVpnDocument.remotes(profile.openVpnConfig).map { it.host } else emptyList()
-                Redactor.sensitiveNames(plan.hosts.keys + carried)
-            }
+        GatewayPlan.create(endpoints) { host ->
+            IpLiterals.canonical(host)?.let { return@create listOf(it) }
+            check(!strictNumeric) { "Strict zero physical DNS is enabled; numeric IP gateway is required" }
+            (network.key as Network).getAllByName(host).map { it.hostAddress!! }
+        }.also { plan ->
+            // OpenVPN servers reached through stunnel are named only in its logs.
+            val carried = if (profile.mode == ConnectionMode.OPENVPN && profile.openVpnViaStunnel)
+                OpenVpnDocument.remotes(profile.openVpnConfig).map { it.host } else emptyList()
+            Redactor.sensitiveNames(plan.hosts.keys + carried)
+        }
     }
 
     // Proxy VPN uses standard 1500 MTU to match physical interfaces and avoid
     // large-frame stalls; it must equal the packet engine's MTU.
     override fun establishBlocking(profile: TunnelProfile) {
         val mtu = if (profile.mode == ConnectionMode.PROXY_VPN) EngineService.PROXY_MTU else 1500
-        val desired = "blocking|${profile.mode}|${profile.proxyIpv6}|${profile.includedApps.joinToString(",")}|$mtu"
+        val routedWithUids = routedApplications(profile.includedApps) { name ->
+            runCatching { packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)) }.isSuccess
+        }.map { name ->
+            val uid = packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)).uid
+            "$name:$uid"
+        }
+        val desired = "blocking|${profile.id}|${profile.mode}|${profile.dnsMode}|${profile.dnsEndpoint}|${profile.suppressServiceBindings}|${profile.proxyIpv6}|${routedWithUids.joinToString(",")}|$mtu"
         synchronized(this) {
-            // Reuse an identical open blocking TUN across reconnects to avoid
-            // tearing down and recreating tun0 (zero routing flap).
+            // Reuse an identical open blocking TUN across reconnects only when
+            // profile identity, DNS mode, and exact installed UIDs all match.
             if (tun != null && tunSignature == desired) return
         }
         establish(if (profile.mode == ConnectionMode.PROXY_VPN) JSONObject().put("mtu", EngineService.PROXY_MTU) else JSONObject(), desired)
@@ -263,6 +324,7 @@ class ConnectionService : VpnService(), TunnelPlatform {
         // Unmetered VPNs inherit meteredness from the underlying network.
         val builder = Builder().setSession("SSLSocks Pro").setMtu(configuration.optInt("mtu", 1500).coerceIn(1280, 9000))
             .setBlocking(false).setMetered(false)
+            .setUnderlyingNetworks(underlying?.let { arrayOf(it) } ?: emptyArray())
         val assigned = selected.mode == ConnectionMode.OPENVPN &&
             (configuration.optString("ipv4").isNotBlank() || configuration.optString("ipv6").isNotBlank())
         val ipv4 = if (assigned) configuration.optString("ipv4") else "198.18.0.1"
@@ -279,7 +341,6 @@ class ConnectionService : VpnService(), TunnelPlatform {
             }
             require(servers.isNotEmpty()) { "OpenVPN needs a DNS server in an assigned address family. Configure dhcp-option DNS or server-pushed DNS." }
             servers.forEach { builder.addDnsServer(it) }
-            configuration.optJSONArray("domains")?.let { domains -> (0 until domains.length()).forEach { builder.addSearchDomain(domains.getString(it)) } }
         } else builder.addDnsServer("198.18.0.2")
         val routed = routedApplications(selected.includedApps) { name ->
             runCatching { packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)) }.isSuccess

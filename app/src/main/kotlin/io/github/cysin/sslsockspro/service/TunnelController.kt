@@ -18,10 +18,11 @@ import java.util.UUID
 /** Connection lifecycle of the VPN owner. Every method runs on the owner's
  * single (main) thread; Binder threads only read [profile] and [accepts].
  *
- * Invariants: worker or network failure keeps the blocking TUN open; only an
- * explicit disconnect, VPN revocation, service destruction, or local-proxy
- * mode closes it. Configuration and authentication errors stop retrying and
- * the first actionable error stays visible. */
+ * Invariants: VPN modes open the blocking TUN BEFORE checking physical network
+ * readiness, captive portals, Private DNS, or gateway DNS lookups, so routed
+ * apps never transmit directly at boot, offline startup, or network handoffs.
+ * Only an explicit disconnect, VPN revocation, service destruction, or
+ * local-proxy mode closes the TUN. */
 class TunnelController(private val platform: TunnelPlatform, private val scope: CoroutineScope) {
     companion object { const val NETWORK_SETTLE_MILLIS = 2000L }
 
@@ -75,6 +76,17 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
         return true
     }
 
+    /** Invoked when an app listed in [TunnelProfile.includedApps] is installed,
+     * reinstalled (receiving a new UID), or uninstalled while active. */
+    fun packageCoverageChanged() {
+        val activeProfile = profile ?: return
+        if (intentionalStop || activeProfile.mode == ConnectionMode.LOCAL_PROXY || activeProfile.includedApps.isEmpty()) return
+        permanentFailure = false
+        reconnectJob?.cancel()
+        retry = 0
+        reconnectJob = scope.launch { reconnectJob = null; connect(activeProfile.id) }
+    }
+
     private suspend fun connect(id: String) {
         intentionalStop = false
         permanentFailure = false
@@ -93,38 +105,89 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
             state(ConnectionStage.VALIDATING, "Checking configuration and credentials")
             platform.validate(selected)
             if (settings.strictNumericGateways && Gateways.lookedUpNames(selected).isNotEmpty()) {
+                // Under Android Always-on VPN, still open the blocking TUN first
+                // so routed apps never fall back to cleartext physical traffic.
+                if (platform.alwaysOn && selected.mode != ConnectionMode.LOCAL_PROXY && !platform.vpnPermissionMissing()) {
+                    platform.establishBlocking(selected)
+                }
                 throw IllegalArgumentException("Strict zero physical DNS is enabled. Replace gateway hostnames with IP addresses so no DNS leaves on the physical network.")
             }
             if (selected.mode == ConnectionMode.LOCAL_PROXY) {
                 check(!platform.alwaysOn) { "Turn off Android always-on VPN before using local proxy mode" }
                 platform.closeTun()
+            } else {
+                if (platform.vpnPermissionMissing()) error("Approve the Android VPN permission before connecting")
+                // Open (or refresh) the blocking TUN BEFORE checking physical network
+                // availability, captive portals, Private DNS, or gateway DNS resolution,
+                // so routed apps stay fail-closed across boot, offline, and profile switches.
+                platform.establishBlocking(selected)
             }
-            val current = platform.physicalNetwork() ?: error("No Wi-Fi or mobile network is available")
-            network = current
-            platform.bindSocketsTo(current)
-            check(!current.captivePortal) { "This hotspot needs sign-in. Open Wi-Fi settings, sign in, and reconnect." }
-            if (selected.mode == ConnectionMode.PROXY_VPN) check(!current.strictPrivateDns) {
-                "Android Private DNS is set to a strict provider. Choose Automatic or Off in Android Private DNS settings to use the VPN's encrypted DNS. No DNS was sent directly."
-            }
-            platform.advertise(current)
-            if (selected.mode != ConnectionMode.LOCAL_PROXY && platform.vpnPermissionMissing()) error("Approve the Android VPN permission before connecting")
-            // Open the blocking TUN BEFORE gateway resolution so routed apps
-            // cannot transmit directly during startup or bootstrap DNS lookups.
-            if (selected.mode == ConnectionMode.PROXY_VPN) platform.establishBlocking(selected)
-            if (selected.mode == ConnectionMode.OPENVPN && !platform.tunOpen) platform.establishBlocking(selected)
-            gateways = platform.resolveGateways(selected, current)
-            state(ConnectionStage.CONNECTING, if (selected.mode == ConnectionMode.LOCAL_PROXY) "Starting local TLS listeners" else "Traffic blocked until the tunnel is ready")
-            if (!platform.engineReady && !platform.engineBound) check(platform.bindEngine()) { "Could not start native engine worker" }
-            else launchEngine()
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) {
             if (requestSession == session) {
+                permanentFailure = true
                 state(ConnectionStage.ERROR, failure.message ?: "Connection validation failed")
-                // Configuration/authentication errors require an edit, not an
-                // endless decrypt/validate/retry loop on the phone.
                 stopIfUnprotected()
             }
+            return
         }
+
+        val selected = profile ?: return
+        if (requestSession != session) return
+        val current = platform.physicalNetwork()
+        network = current
+        platform.bindSocketsTo(current)
+        if (selected.mode != ConnectionMode.LOCAL_PROXY) {
+            platform.advertise(current)
+        }
+        when {
+            current == null -> {
+                if (selected.mode == ConnectionMode.LOCAL_PROXY) {
+                    state(ConnectionStage.ERROR, "No Wi-Fi or mobile network is available")
+                    stopIfUnprotected()
+                } else {
+                    // Keep the blocking TUN open and wait on networkCallback -> evaluateNetwork()
+                    // (or scheduled backoff) rather than stopping the VpnService and leaking on attach.
+                    failed("No Wi-Fi or mobile network is available; protected traffic remains blocked.", retryAllowed = false)
+                }
+                return
+            }
+            current.captivePortal -> {
+                if (selected.mode == ConnectionMode.LOCAL_PROXY) {
+                    state(ConnectionStage.ERROR, "This hotspot needs sign-in. Open Wi-Fi settings, sign in, and reconnect.")
+                    stopIfUnprotected()
+                } else {
+                    failed("This hotspot needs sign-in. Open Wi-Fi settings, sign in, and reconnect.", retryAllowed = false)
+                }
+                return
+            }
+            selected.mode != ConnectionMode.LOCAL_PROXY && current.strictPrivateDns -> {
+                failed(STRICT_PRIVATE_DNS_MESSAGE, retryAllowed = false)
+                return
+            }
+        }
+
+        gateways = try {
+            platform.resolveGateways(selected, current)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: Exception) {
+            if (requestSession == session) {
+                if (selected.mode == ConnectionMode.LOCAL_PROXY) {
+                    state(ConnectionStage.ERROR, failure.message ?: "Could not resolve gateway hostname")
+                    stopIfUnprotected()
+                } else {
+                    failed(failure.message ?: "Could not resolve gateway hostname; protected traffic remains blocked.", retryAllowed = true)
+                }
+            }
+            return
+        }
+        if (requestSession != session) return
+        state(ConnectionStage.CONNECTING, if (selected.mode == ConnectionMode.LOCAL_PROXY) "Starting local TLS listeners" else "Traffic blocked until the tunnel is ready")
+        if (!platform.engineReady && !platform.engineBound) {
+            if (!platform.bindEngine()) {
+                failed("Could not start native engine worker", retryAllowed = true)
+            }
+        } else launchEngine()
     }
 
     private fun launchEngine() {
@@ -197,25 +260,35 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
 
     /** A working tunnel survives a network change: new gateway sockets bind
      * to the new network and the worker re-checks the tunnel, escalating to
-     * a full reconnect only if that check fails. */
-    private fun evaluateNetwork() {
+     * a full reconnect if resolved gateway addresses changed or checks fail. */
+    private suspend fun evaluateNetwork() {
         val replacement = platform.physicalNetwork()
-        if (profile == null || intentionalStop) return
+        val activeProfile = profile ?: return
+        if (intentionalStop) return
         val previous = network
         if (replacement?.key == previous?.key && replacement?.signature == previous?.signature) return
         network = replacement
-        if (replacement == null) platform.advertise(null)
+        if (replacement == null && activeProfile.mode != ConnectionMode.LOCAL_PROXY) platform.advertise(null)
         platform.bindSocketsTo(replacement)
         val established = platform.status.stage == ConnectionStage.CONNECTED || platform.status.stage == ConnectionStage.LISTENING
         when {
             replacement == null -> failed("Network unavailable; protected traffic remains blocked.")
             replacement.captivePortal -> failed("This hotspot needs sign-in. Open Wi-Fi settings, sign in, and reconnect.", retryAllowed = false)
-            profile?.mode == ConnectionMode.PROXY_VPN && replacement.strictPrivateDns -> failed(
-                "Android Private DNS is set to a strict provider. Choose Automatic or Off in Android Private DNS settings to use the VPN's encrypted DNS. No DNS was sent directly.",
-                retryAllowed = false)
+            activeProfile.mode != ConnectionMode.LOCAL_PROXY && replacement.strictPrivateDns ->
+                failed(STRICT_PRIVATE_DNS_MESSAGE, retryAllowed = false)
             previous == null || !established -> reconnectNow("Network available; reconnecting.")
             else -> {
-                if (replacement.key != previous.key) platform.advertise(replacement)
+                if (replacement.key != previous.key && Gateways.lookedUpNames(activeProfile).isNotEmpty()) {
+                    val refreshed = runCatching { platform.resolveGateways(activeProfile, replacement) }.getOrNull()
+                    if (refreshed == null || refreshed.allowed != gateways?.allowed) {
+                        reconnectNow("Physical network changed gateway addresses; reconnecting.")
+                        return
+                    }
+                    gateways = refreshed
+                }
+                if (replacement.key != previous.key && activeProfile.mode != ConnectionMode.LOCAL_PROXY) {
+                    platform.advertise(replacement)
+                }
                 platform.engineNetworkChanged(session, sameNetwork = replacement.key == previous.key)
                 platform.log("Network changed; keeping the tunnel and checking it")
             }
@@ -314,3 +387,6 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
         platform.notify(message)
     }
 }
+
+private const val STRICT_PRIVATE_DNS_MESSAGE =
+    "Android Private DNS is set to a strict provider. Choose Automatic or Off in Android Private DNS settings so VPN DNS is never hijacked to a third-party DoT provider. No DNS was sent directly."
