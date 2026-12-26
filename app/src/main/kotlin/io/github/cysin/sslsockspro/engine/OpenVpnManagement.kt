@@ -29,7 +29,8 @@ class OpenVpnManagement(
 ) : AutoCloseable {
     private val socket = LocalSocket()
     private val descriptors = ArrayDeque<FileDescriptor>()
-    private val network = JSONObject().put("mtu", 1500).put("dns", JSONArray()).put("domains", JSONArray())
+    private var network = freshNetwork()
+    private fun freshNetwork() = JSONObject().put("mtu", 1500).put("dns", JSONArray()).put("domains", JSONArray())
     /** A static challenge combines the user's code with the saved password; a
      * dynamic (CRV1) challenge answers the server's state on the next request. */
     private sealed interface Challenge
@@ -210,7 +211,11 @@ class OpenVpnManagement(
             }
             "PERSIST_TUN_ACTION" -> response = "OPEN_BEFORE_CLOSE"
             "OPENTUN" -> {
-                val tun = callback.acquireTun(network.toString(), session)
+                val snapshot = network.toString()
+                // Reset pushed interface/DNS state so subsequent SIGUSR1 reconnects
+                // never retain stale DNS servers or dropped address families.
+                network = freshNetwork()
+                val tun = callback.acquireTun(snapshot, session)
                 if (tun == null) response = "cancel"
                 else {
                     tun.use {
@@ -221,10 +226,10 @@ class OpenVpnManagement(
                     return
                 }
             }
-            // Search domains are harmless; routes are ignored because the VPN
-            // always routes all traffic of covered apps (full tunnel).
-            "DNSDOMAIN" -> if (Regex("[A-Za-z0-9.-]{1,253}").matches(extra)) network.getJSONArray("domains").put(extra)
-            "ROUTE", "ROUTE6", "HTTPPROXY" -> Unit
+            // Ignore pushed search domains and split routes: search suffixes can
+            // leak short hostnames to external resolvers, and the VPN always
+            // routes all traffic of covered apps (full tunnel).
+            "DNSDOMAIN", "ROUTE", "ROUTE6", "HTTPPROXY" -> Unit
             else -> response = "cancel"
         }
         command("needok '$name' $response\n")

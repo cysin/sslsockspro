@@ -10,7 +10,12 @@ object Gateways {
     fun endpoints(profile: TunnelProfile): List<Endpoint> = buildList {
         if (profile.mode != ConnectionMode.OPENVPN || profile.openVpnViaStunnel) {
             val document = StunnelDocument.parse(profile.config)
-            document.sections.forEach { addAll(document.remotes(it)) }
+            if (profile.mode == ConnectionMode.LOCAL_PROXY) {
+                document.sections.forEach { addAll(document.remotes(it)) }
+            } else if (document.sections.isNotEmpty()) {
+                val selected = profile.selectedSection.takeIf { it in document.sections } ?: document.sections.first()
+                addAll(document.remotes(selected))
+            }
         }
         if (profile.mode == ConnectionMode.OPENVPN && !profile.openVpnViaStunnel) addAll(OpenVpnDocument.remotes(profile.openVpnConfig))
     }

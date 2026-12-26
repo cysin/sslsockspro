@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -89,10 +90,25 @@ internal fun StatusScreen(ui: MainViewModel, padding: PaddingValues, onConnect: 
             }
             network.transport?.let { Text("Current network: $it", style = MaterialTheme.typography.bodySmall) }
             val tunnels = ui.tunnels[displayedProfile.id].orEmpty().size
+            if (displayedProfile.mode != ConnectionMode.LOCAL_PROXY) {
+                val batteryUnrestricted = remember(status.stage) {
+                    runCatching { context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(true)
+                }
+                if (status.running && status.lockdownEnabled) {
+                    Text("System lockdown active: traffic is blocked if the app stops.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("Always-on VPN lockdown (Block connections without VPN) is off. Enable it in Android VPN settings to block direct IP/DNS leaks if this app stops or restarts.",
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                if (!batteryUnrestricted) {
+                    Text("Battery restrictions are active for SSLSocks Pro. Set battery usage to Unrestricted to prevent background tunnel drops in multi-user spaces.",
+                        color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodySmall)
+                }
+            }
             if (displayedProfile.mode == ConnectionMode.LOCAL_PROXY) Text(
                 "Local proxy listeners can be used by any app on this phone.", style = MaterialTheme.typography.bodySmall)
             else if (tunnels > 1 && (displayedProfile.mode != ConnectionMode.OPENVPN || displayedProfile.openVpnViaStunnel)) Text(
-                "Other tunnels in this profile listen on loopback ports that any app on this phone can use.", style = MaterialTheme.typography.bodySmall)
+                "VPN mode starts only the selected tunnel on a private guarded loopback port; other tunnels stay closed.", style = MaterialTheme.typography.bodySmall)
         }
         if (network.captivePortal) {
             Text("This hotspot requires sign-in. Finish sign-in before connecting; the app will not bypass a blocked VPN.", color = MaterialTheme.colorScheme.error)
@@ -102,6 +118,7 @@ internal fun StatusScreen(ui: MainViewModel, padding: PaddingValues, onConnect: 
             "Set Android Private DNS to Automatic or Off. This VPN supplies DNS-over-HTTPS through your tunnel and never falls back to direct DNS.",
             color = MaterialTheme.colorScheme.error)
         OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }) { Text("Always-on and block-without-VPN settings") }
+        OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }) { Text("Battery unrestricted settings") }
         OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }) { Text("Wi-Fi and hotspot sign-in") }
     }
 }

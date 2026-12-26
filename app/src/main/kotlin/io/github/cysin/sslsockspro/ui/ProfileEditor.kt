@@ -145,20 +145,20 @@ internal fun ProfileEditor(profile: TunnelProfile, onChange: (TunnelProfile) -> 
                             Checkbox(profile.dnsMode == DnsMode.PROXY, { onChange(profile.copy(dnsMode = if (it) DnsMode.PROXY else DnsMode.DOH)) })
                             Text("Resolve names at the proxy server")
                         }
-                        Text(if (profile.dnsMode == DnsMode.PROXY) "Apps receive placeholder addresses and your proxy looks names up, so no DNS-over-HTTPS provider sees them. " +
-                            "Other record types, such as mail or service records, still use DNS-over-HTTPS through the tunnel."
-                            else "Apps' lookups use DNS-over-HTTPS through the tunnel; the provider below sees the names and your proxy's address.",
+                        Text(if (profile.dnsMode == DnsMode.PROXY) "Apps receive placeholder addresses (198.18.128.0/17) and your proxy resolves names without third-party DoH health probes. " +
+                            "Note: apps can see placeholder destination IPs; for real public IPs without third-party DoH, turn this off and use tls:// or a proxy-local tcp:// resolver below."
+                            else "Apps receive real public IPs via tunneled DNS (https:// DoH, tls:// DoT, or proxy-local tcp://). Local/private LAN and reverse-DNS queries are blocked locally.",
                             style = MaterialTheme.typography.bodySmall)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(profile.proxyIpv6, { onChange(profile.copy(proxyIpv6 = it)) }); Text("Enable IPv6 destinations")
                         }
                         Text("Enable only when the proxy exit can reach IPv6 sites. When disabled, Android blocks IPv6 and apps use IPv4; there is no direct IPv6 fallback.")
-                        SecureTextField(profile.dnsEndpoint, { onChange(profile.copy(dnsEndpoint = it)) }, "DNS-over-HTTPS endpoint", Modifier.fillMaxWidth(),
-                            error = if (Regex("https://[^\\s/@]+(:\\d+)?(/\\S*)?").matches(profile.dnsEndpoint)) null else "Use an https:// address without credentials")
+                        SecureTextField(profile.dnsEndpoint, { onChange(profile.copy(dnsEndpoint = it)) }, "Tunneled DNS endpoint (https://, tls://, or tcp://)", Modifier.fillMaxWidth(),
+                            error = if (io.github.cysin.sslsockspro.network.TunneledDns.isValidEndpoint(profile.dnsEndpoint)) null else "Use https://, tls://host[:853], or tcp://ip[:53] without credentials")
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(profile.suppressServiceBindings, { onChange(profile.copy(suppressServiceBindings = it)) }); Text("Suppress DNS SVCB/HTTPS (64/65)")
                         }
-                        Text("DNS uses HTTPS through this tunnel. Other UDP, including QUIC, is blocked. Set Android Private DNS to Automatic or Off.")
+                        Text("All DNS uses this tunnel; TCP 853 DoT, mDNS, private/LAN IP targets, and non-DNS UDP (including QUIC) are blocked. Set Android Private DNS to Automatic or Off.")
                     }
                     validation?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Button(onClick = ::save, modifier = Modifier.fillMaxWidth()) { Text("Save profile") }

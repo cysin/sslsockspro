@@ -19,6 +19,7 @@ data class NetworkSnapshot(
  * on the controller's thread; suspending ones move blocking work elsewhere. */
 interface TunnelPlatform {
     val alwaysOn: Boolean
+    val lockdownEnabled: Boolean
     val tunOpen: Boolean
     val engineBound: Boolean
     val engineReady: Boolean
@@ -34,8 +35,8 @@ interface TunnelPlatform {
     fun physicalNetwork(): NetworkSnapshot?
     /** Gateway sockets created from now on bind to [network]. */
     fun bindSocketsTo(network: NetworkSnapshot?)
-    /** Advertise [network] as the VPN's underlying network. */
-    fun advertise(network: NetworkSnapshot)
+    /** Advertise [network] as the VPN's underlying network, or empty when offline. */
+    fun advertise(network: NetworkSnapshot?)
     suspend fun resolveGateways(profile: TunnelProfile, network: NetworkSnapshot): GatewayPlan
 
     /** Opens a TUN that blocks routed traffic until the engine is ready. */

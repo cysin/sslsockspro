@@ -53,6 +53,7 @@ class ConnectionService : VpnService(), TunnelPlatform {
     private val store get() = (application as TunnelApplication).profiles
     private var engine: IEngineService? = null
     @Volatile private var tun: ParcelFileDescriptor? = null
+    private var tunSignature: String? = null
     private var bound = false
     @Volatile private var underlying: Network? = null
     private var registered = false
@@ -62,8 +63,13 @@ class ConnectionService : VpnService(), TunnelPlatform {
             return socket.use {
                 if (!controller.accepts(sessionId) || Binder.getCallingUid() != Process.myUid()) return@use false
                 try {
-                    if (controller.profile?.mode != ConnectionMode.LOCAL_PROXY && !protect(it.fd)) return@use false
-                    underlying?.bindSocket(it.fileDescriptor)
+                    if (controller.profile?.mode != ConnectionMode.LOCAL_PROXY) {
+                        val network = underlying ?: return@use false
+                        if (!protect(it.fd)) return@use false
+                        network.bindSocket(it.fileDescriptor)
+                    } else {
+                        underlying?.bindSocket(it.fileDescriptor)
+                    }
                     true
                 } catch (_: Exception) { false }
             }
@@ -154,7 +160,9 @@ class ConnectionService : VpnService(), TunnelPlatform {
         startForeground(1, notification("Preparing connection"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         if (controller.stopping) return START_NOT_STICKY
         if (!registered) {
-            manager.registerNetworkCallback(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            manager.registerNetworkCallback(NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback)
             registered = true
         }
@@ -176,6 +184,7 @@ class ConnectionService : VpnService(), TunnelPlatform {
     // TunnelPlatform
 
     override val alwaysOn: Boolean get() = isAlwaysOn
+    override val lockdownEnabled: Boolean get() = isLockdownEnabled
     override val tunOpen: Boolean get() = tun != null
     override val engineBound: Boolean get() = bound
     override val engineReady: Boolean get() = engine != null
@@ -220,7 +229,9 @@ class ConnectionService : VpnService(), TunnelPlatform {
             captivePortal = captive, strictPrivateDns = !properties?.privateDnsServerName.isNullOrBlank())
     }
     override fun bindSocketsTo(network: NetworkSnapshot?) { underlying = network?.key as Network? }
-    override fun advertise(network: NetworkSnapshot) { setUnderlyingNetworks(arrayOf(network.key as Network)) }
+    override fun advertise(network: NetworkSnapshot?) {
+        setUnderlyingNetworks(if (network == null) emptyArray() else arrayOf(network.key as Network))
+    }
     override suspend fun resolveGateways(profile: TunnelProfile, network: NetworkSnapshot): GatewayPlan = withContext(Dispatchers.IO) {
         val endpoints = Gateways.endpoints(profile)
         GatewayPlan.create(endpoints) { host -> (network.key as Network).getAllByName(host).map { it.hostAddress!! } }
@@ -232,13 +243,21 @@ class ConnectionService : VpnService(), TunnelPlatform {
             }
     }
 
-    // Proxy VPN packets never leave the phone as-is, so the TUN MTU can be
-    // large; it must equal the packet engine's MTU.
-    override fun establishBlocking(profile: TunnelProfile) =
-        establish(if (profile.mode == ConnectionMode.PROXY_VPN) JSONObject().put("mtu", EngineService.PROXY_MTU) else JSONObject())
-    override fun closeTun() { synchronized(this) { tun?.close(); tun = null } }
+    // Proxy VPN uses standard 1500 MTU to match physical interfaces and avoid
+    // large-frame stalls; it must equal the packet engine's MTU.
+    override fun establishBlocking(profile: TunnelProfile) {
+        val mtu = if (profile.mode == ConnectionMode.PROXY_VPN) EngineService.PROXY_MTU else 1500
+        val desired = "blocking|${profile.mode}|${profile.proxyIpv6}|${profile.includedApps.joinToString(",")}|$mtu"
+        synchronized(this) {
+            // Reuse an identical open blocking TUN across reconnects to avoid
+            // tearing down and recreating tun0 (zero routing flap).
+            if (tun != null && tunSignature == desired) return
+        }
+        establish(if (profile.mode == ConnectionMode.PROXY_VPN) JSONObject().put("mtu", EngineService.PROXY_MTU) else JSONObject(), desired)
+    }
+    override fun closeTun() { synchronized(this) { tun?.close(); tun = null; tunSignature = null } }
 
-    @Synchronized private fun establish(configuration: JSONObject) {
+    @Synchronized private fun establish(configuration: JSONObject, signature: String? = null) {
         val selected = controller.profile ?: return
         // A generic session name keeps profile names out of system VPN UI.
         // Unmetered VPNs inherit meteredness from the underlying network.
@@ -274,6 +293,7 @@ class ConnectionService : VpnService(), TunnelPlatform {
         val replacement = builder.establish() ?: error("Android revoked VPN permission")
         val previous = tun
         tun = replacement
+        tunSignature = signature
         previous?.close()
     }
 

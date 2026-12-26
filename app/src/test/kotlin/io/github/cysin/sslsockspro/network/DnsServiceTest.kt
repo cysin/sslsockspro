@@ -91,9 +91,34 @@ class DnsServiceTest {
         assertEquals(0, resolve(service, query("example.org", Type.HTTPS)).getSection(Section.ANSWER).size)
         assertTrue("Address queries never reach a resolver", upstream.queries.isEmpty())
         resolve(service, query("example.org", Type.MX))
-        resolve(service, query("localhost", Type.A))
-        resolve(service, query("printer.local", Type.A))
-        assertEquals("Other types and local names use real DNS", 3, upstream.queries.size)
+        val localhostReply = resolve(service, query("localhost", Type.A))
+        assertEquals("127.0.0.1", (localhostReply.getSection(Section.ANSWER).single() as ARecord).address.hostAddress)
+        val localReply = resolve(service, query("printer.local", Type.A))
+        assertEquals(Rcode.NXDOMAIN, localReply.rcode)
+        assertEquals("Only public non-address record types reach upstream; local names stay local", 1, upstream.queries.size)
+    }
+
+    @Test fun localPrivateAndReverseDnsQueriesNeverReachUpstream() {
+        val upstream = Upstream { answer(it) }
+        val service = DnsService(upstream, DnsCache(), null, ipv6 = true)
+        val blocked = listOf(
+            "router", "wpad", "printer.local", "nas.lan", "device.home.arpa", "corp.internal",
+            "172.0.168.192.in-addr.arpa", "1.0.0.10.in-addr.arpa", "1.0.18.198.in-addr.arpa",
+            "254.169.254.169.in-addr.arpa", "1.16.172.in-addr.arpa", "1.64.100.in-addr.arpa",
+            "1.0.0.127.in-addr.arpa", "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa",
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.3.5.3.5.0.0.d.f.ip6.arpa",
+        )
+        for (name in blocked) {
+            val reply = resolve(service, query(name, Type.A))
+            assertEquals("Expected local NXDOMAIN for $name", Rcode.NXDOMAIN, reply.rcode)
+        }
+        val localhostAaaa = resolve(service, query("localhost", Type.AAAA))
+        assertEquals(Rcode.NOERROR, localhostAaaa.rcode)
+        assertEquals(1, localhostAaaa.getSection(Section.ANSWER).size)
+        assertTrue("No local/private query may escape to upstream DNS", upstream.queries.isEmpty())
+        // Public reverse DNS still resolves through upstream.
+        resolve(service, query("1.1.1.1.in-addr.arpa", Type.PTR))
+        assertEquals(1, upstream.queries.size)
     }
 
     @Test fun exhaustedSyntheticRangesReuseTheLeastRecentlyUsedAddress() {

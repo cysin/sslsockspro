@@ -107,4 +107,55 @@ class TunneledDnsTest {
             client.dispatcher.executorService.shutdown()
         }
     }
+
+    @Test fun validatesHttpsTlsAndTcpDnsEndpoints() {
+        assertTrue(TunneledDns.isValidEndpoint("https://cloudflare-dns.com/dns-query"))
+        assertTrue(TunneledDns.isValidEndpoint("tls://dns.quad9.net"))
+        assertTrue(TunneledDns.isValidEndpoint("tls://1.1.1.1:853"))
+        assertTrue(TunneledDns.isValidEndpoint("tcp://127.0.0.1:53"))
+        assertTrue(TunneledDns.isValidEndpoint("tcp://[::1]:53"))
+        assertFalse(TunneledDns.isValidEndpoint("http://cloudflare-dns.com/dns-query"))
+        assertFalse(TunneledDns.isValidEndpoint("https://user:pass@dns.example/dns-query"))
+        assertFalse(TunneledDns.isValidEndpoint("tls://user@dns.example"))
+        assertFalse(TunneledDns.isValidEndpoint("udp://1.1.1.1:53"))
+    }
+
+    @Test(timeout = 15000) fun tcpDnsTunnelsLengthPrefixedPaddedQueriesOverHttpConnect() {
+        ServerSocket(0, 5, InetAddress.getLoopbackAddress()).use { proxy ->
+            val request = AtomicReference<String>()
+            val server = thread {
+                proxy.accept().use { client ->
+                    client.soTimeout = 5000
+                    val input = client.getInputStream()
+                    val connectHeader = StringBuilder()
+                    while (!connectHeader.endsWith("\r\n\r\n")) connectHeader.append(input.read().toChar())
+                    request.set(connectHeader.toString())
+                    client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
+                    client.getOutputStream().flush()
+                    val din = java.io.DataInputStream(input)
+                    val len = din.readUnsignedShort()
+                    assertEquals(0, len % 128)
+                    val wire = ByteArray(len).also(din::readFully)
+                    val incoming = Message(wire)
+                    assertEquals(0, incoming.header.id)
+                    val reply = Message(0).apply {
+                        header.setFlag(Flags.QR.toInt())
+                        addRecord(incoming.question, Section.QUESTION)
+                        addRecord(ARecord(name, DClass.IN, 60, InetAddress.getByName("192.0.2.42")), Section.ANSWER)
+                    }.toWire()
+                    val dout = java.io.DataOutputStream(client.getOutputStream())
+                    dout.writeShort(reply.size); dout.write(reply); dout.flush()
+                }
+            }
+            TunneledDns("tcp://127.0.0.1:53", Endpoint("127.0.0.1", proxy.localPort), ProxyKind.HTTP_CONNECT, true,
+                "vpn" to "secret").use { dns ->
+                val answer = Message(dns.resolve(query(Type.A).toWire()))
+                assertEquals(0x1234, answer.header.id)
+                assertEquals("192.0.2.42", (answer.getSection(Section.ANSWER).single() as ARecord).address.hostAddress)
+            }
+            server.join(5000)
+            assertTrue(request.get().startsWith("CONNECT 127.0.0.1:53 HTTP/1.1\r\n"))
+            assertTrue(request.get().contains("Proxy-Authorization: " + okhttp3.Credentials.basic("vpn", "secret")))
+        }
+    }
 }

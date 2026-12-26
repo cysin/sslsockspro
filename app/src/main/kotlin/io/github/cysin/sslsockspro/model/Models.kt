@@ -59,6 +59,7 @@ data class ConnectionStatus(
     val running: Boolean = false,
     val vpnActive: Boolean = false,
     val alwaysOn: Boolean = false,
+    val lockdownEnabled: Boolean = false,
 )
 
 @Serializable
@@ -68,6 +69,8 @@ data class AppSettings(
     val darkTheme: Boolean? = null,
     /** Start the selected local-proxy profile after the phone boots. */
     val bootStartLocalProxy: Boolean = false,
+    /** Refuse profiles whose gateway is a hostname so zero DNS ever leaves on the physical network. */
+    val strictNumericGateways: Boolean = false,
 )
 
 /** Portable snapshot: profiles and settings. Format 1 predates split storage. */

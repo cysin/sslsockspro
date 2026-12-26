@@ -46,6 +46,7 @@ class SocksRelay(
     private val target: (String) -> String = { it },
     private val keepWarm: () -> Boolean = { false },
     private val maxSessions: Int = 1024,
+    private val udpOwnerCheck: (InetSocketAddress, InetSocketAddress) -> Boolean = { _, _ -> true },
     private val dns: DnsHandler,
 ) : AutoCloseable {
     val username = "vpn"
@@ -79,12 +80,13 @@ class SocksRelay(
     private val dnsFailures = AtomicLong()
     private val unassociatedUdp = AtomicLong()
     private val rejectedLocalClients = AtomicLong()
+    private val blockedDestinations = AtomicLong()
     private val evicted = AtomicLong()
     private val warmUsed = AtomicLong()
 
     fun diagnostics(): String = "DNS requests=${dnsRequests.get()} replies=${dnsResponses.get()} failures=${dnsFailures.get()} in flight=${dnsInFlight.get()}; " +
-        "unassociated UDP=${unassociatedUdp.get()}; rejected local clients=${rejectedLocalClients.get()}; connections=${slots.get()}; " +
-        "evicted idle=${evicted.get()}; warm connections used=${warmUsed.get()}"
+        "unassociated UDP=${unassociatedUdp.get()}; rejected local clients=${rejectedLocalClients.get()}; blocked targets=${blockedDestinations.get()}; " +
+        "connections=${slots.get()}; evicted idle=${evicted.get()}; warm connections used=${warmUsed.get()}"
 
     private enum class Stage { GREETING, CREDENTIALS, REQUEST, HTTP_REQUEST, CONNECTING, UPSTREAM, STREAM, DNS, UDP_CONTROL }
     private enum class Answer { METHOD, AUTH, REPLY }
@@ -221,7 +223,7 @@ class SocksRelay(
 
     private fun writeLeft(session: Session) {
         while (session.replies.isNotEmpty()) {
-            val reply = session.replies.peekFirst()
+            val reply = session.replies.peekFirst() ?: break
             session.left.write(reply)
             if (reply.hasRemaining()) return
             session.replies.removeFirst()
@@ -348,6 +350,13 @@ class SocksRelay(
             }
             command != 1 || port == 0 -> refuse(session, socksReply(7))
             port == 53 -> { reply(session, socksReply(0)); session.stage = Stage.DNS; session.lastActivity = System.nanoTime() }
+            // Block DNS-over-TLS (TCP 853), mDNS (TCP 5353), and non-53 probes to
+            // the VPN TUN/DNS virtual endpoints (e.g. netd opportunistic DoT to 198.18.0.2:853)
+            // so apps and the OS always use the controlled, padded tunnel DNS.
+            port == 853 || port == 5353 || address == "198.18.0.1" || address == "198.18.0.2" -> {
+                blockedDestinations.incrementAndGet()
+                refuse(session, socksReply(2))
+            }
             else -> connect(session, address, port)
         }
         return total
@@ -383,6 +392,13 @@ class SocksRelay(
     private fun connect(session: Session, address: String, port: Int) {
         val name = try { target(address) } catch (_: Exception) {
             refuse(session, if (session.http) httpStatus("502 Bad Gateway") else socksReply(4)); return
+        }
+        // Routed apps (SOCKS5 frontend from TUN) must never probe the proxy server's
+        // loopback, RFC1918 LAN, link-local / cloud-metadata (169.254.169.254), ULA,
+        // or unmapped 198.18.0.0/15 ranges.
+        if (!session.http && isBlockedAppDestination(name)) {
+            blockedDestinations.incrementAndGet()
+            refuse(session, socksReply(2)); return
         }
         session.targetHost = name; session.targetPort = port
         session.deadline = System.nanoTime() + HANDSHAKE
@@ -682,9 +698,12 @@ class SocksRelay(
         datagram.clear()
         val source = udp.receive(datagram) as? InetSocketAddress ?: return
         if (!source.address.isLoopbackAddress) return
-        val association = associations.firstOrNull { it.learnedPort == source.port }
-            ?: associations.firstOrNull { it.learnedPort == 0 } ?: run { unassociatedUdp.incrementAndGet(); return }
-        association.learnedPort = source.port
+        val existing = associations.firstOrNull { it.learnedPort == source.port }
+        val association = existing ?: associations.firstOrNull { it.learnedPort == 0 }?.also { candidate ->
+            val owned = runCatching { udpOwnerCheck(source, udp.localAddress as InetSocketAddress) }.getOrDefault(false)
+            if (!owned) { rejectedLocalClients.incrementAndGet(); return }
+            candidate.learnedPort = source.port
+        } ?: run { unassociatedUdp.incrementAndGet(); return }
         datagram.flip()
         val wire = ByteArray(datagram.remaining()).also(datagram::get)
         try {
@@ -757,6 +776,54 @@ class SocksRelay(
 
         private fun httpStatus(status: String): ByteArray =
             "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII)
+
+        private val IPV4_LITERAL = Regex("(?:\\d{1,3}\\.){3}\\d{1,3}")
+
+        /** Blocks literal non-global destinations (loopback, RFC1918, CGNAT,
+         * link-local / cloud metadata, ULA, multicast, unmapped 198.18.0.0/15)
+         * from leaving routed Android apps toward the remote proxy host. */
+        internal fun isBlockedAppDestination(host: String): Boolean {
+            val literal = host.contains(':') || (IPV4_LITERAL.matches(host) && host.split('.').all { it.toIntOrNull() in 0..255 })
+            if (!literal) return false
+            val bytes = runCatching { InetAddress.getByName(host).address }.getOrNull() ?: return true
+            return when (bytes.size) {
+                4 -> isBlockedIpv4(bytes)
+                16 -> isBlockedIpv6(bytes)
+                else -> true
+            }
+        }
+
+        private fun isBlockedIpv4(b: ByteArray): Boolean {
+            val a = b[0].toInt() and 255
+            val c = b[1].toInt() and 255
+            val d = b[2].toInt() and 255
+            return when {
+                a == 0 || a == 10 || a == 127 || a >= 224 -> true
+                a == 100 && c in 64..127 -> true // CGNAT 100.64.0.0/10
+                a == 169 && c == 254 -> true // link-local & cloud metadata 169.254.169.254
+                a == 172 && c in 16..31 -> true // RFC1918
+                a == 192 && c == 168 -> true // RFC1918
+                a == 192 && c == 0 && d == 0 -> true // IETF protocol assignments
+                a == 198 && c in 18..19 -> true // unmapped RFC2544 / TUN / FakeDns range
+                else -> false
+            }
+        }
+
+        private fun isBlockedIpv6(b: ByteArray): Boolean {
+            if (b.all { it == 0.toByte() }) return true // ::
+            if (b.take(15).all { it == 0.toByte() } && b[15] == 1.toByte()) return true // ::1
+            val b0 = b[0].toInt() and 255
+            val b1 = b[1].toInt() and 255
+            if (b0 == 0xff) return true // multicast
+            if ((b0 and 0xfe) == 0xfc) return true // ULA fc00::/7 (incl. fd00:5353::)
+            if (b0 == 0xfe && (b1 and 0xc0) == 0x80) return true // link-local fe80::/10
+            if (b0 == 0xfe && (b1 and 0xc0) == 0xc0) return true // deprecated site-local fec0::/10
+            // IPv4-mapped ::ffff:a.b.c.d
+            if (b.take(10).all { it == 0.toByte() } && b[10] == 0xff.toByte() && b[11] == 0xff.toByte()) {
+                return isBlockedIpv4(b.copyOfRange(12, 16))
+            }
+            return false
+        }
 
         /** IPv4 and IPv6 literals use their own address types, never a name. */
         internal fun address(host: String, port: Int): ByteArray {

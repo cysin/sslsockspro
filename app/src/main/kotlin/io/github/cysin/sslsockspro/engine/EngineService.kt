@@ -157,6 +157,7 @@ class EngineService : Service() {
         private var relay: SocksRelay? = null
         @Volatile private var dns: TunneledDns? = null
         @Volatile private var resolver: DnsService? = null
+        @Volatile private var activeProxyProbe: (() -> Unit)? = null
         @Volatile private var running = true
         @Volatile var statsIntervalMs = statsInterval
             set(value) { field = value; applyOpenVpnStats() }
@@ -207,10 +208,12 @@ class EngineService : Service() {
                 if (internal) upstream = Endpoint("127.0.0.1", freeLoopbackPort())
                 val listeners = upstream?.let { mapOf(selected to it) }.orEmpty()
                 val config = File(directory, "stunnel.conf")
-                config.writeText(document.renderRuntime(directory.absolutePath, credentialPath, hosts, listeners))
+                config.writeText(document.renderRuntime(directory.absolutePath, credentialPath, hosts, listeners,
+                    onlySection = if (internal) selected else null))
                 stunnel = process("libstunnel_exec.so", config, allowed, guardedPorts = if (guarded) listOf(upstream!!.port) else emptyList())
                 checkRunning()
-                for (section in document.sections) {
+                val sectionsToAwait = if (internal) listOf(selected) else document.sections
+                for (section in sectionsToAwait) {
                     val listener = listeners[section] ?: document.listener(section)
                     awaitListener(listener.host, listener.port, stunnel!!)
                 }
@@ -226,14 +229,26 @@ class EngineService : Service() {
                         existing?.takeIf { it.mode == profile.dnsMode } ?: DnsState(profile.dnsMode, DnsCache(),
                             if (profile.dnsMode == DnsMode.PROXY) FakeDns() else null)
                     }!!
-                    relay = SocksRelay(upstream!!, backend(profile, upstream), ownerCheck, profile.backendCredentials(),
+                    val resolvedBackend = backend(profile, upstream!!)
+                    val udpGuarded = guarded && owner.udpAvailable()
+                    if (guarded && !udpGuarded) log("Loopback UDP owner attribution is unavailable on this build; using TCP-authenticated association")
+                    val udpOwnerCheck: (java.net.InetSocketAddress, java.net.InetSocketAddress) -> Boolean =
+                        if (udpGuarded) owner::ownedUdp else { _, _ -> true }
+                    relay = SocksRelay(upstream, resolvedBackend, ownerCheck, profile.backendCredentials(),
                         target = state.synthetic?.let { names -> names::target } ?: { it },
-                        keepWarm = { power.isInteractive }) { query, reply -> resolver!!.resolve(query, reply) }
+                        keepWarm = { power.isInteractive }, udpOwnerCheck = udpOwnerCheck) { query, reply -> resolver!!.resolve(query, reply) }
                     val relayEndpoint = Endpoint("127.0.0.1", relay!!.port)
                     dns = TunneledDns(profile.dnsEndpoint, relayEndpoint, ProxyKind.HTTP_CONNECT, profile.suppressServiceBindings,
                         relay!!.username to relay!!.password)
                     resolver = DnsService(dns!!::resolveAsync, state.cache, state.synthetic, profile.proxyIpv6)
-                    probe(dns!!)
+                    activeProxyProbe = if (profile.dnsMode == DnsMode.PROXY) {
+                        // In proxy-side DNS mode, verify stunnel + remote proxy end-to-end
+                        // without contacting any third-party DoH provider.
+                        { probeProxyBackend(upstream, resolvedBackend, profile.backendCredentials()) }
+                    } else {
+                        { probe(dns!!) }
+                    }
+                    activeProxyProbe!!.invoke()
                     checkRunning()
                     tun = callback.acquireTun("{}", id) ?: error("VPN interface is unavailable")
                     val config = File(directory, "hev.yml")
@@ -336,7 +351,7 @@ class EngineService : Service() {
                         // down every connection; three consecutive failures do.
                         val interval = TimeUnit.SECONDS.toNanos(if (power.isInteractive) 30 else 300)
                         try {
-                            if (healthFailures > 0 || System.nanoTime() - relay!!.lastUpstreamSuccess.get() > interval) probe(dns!!)
+                            if (healthFailures > 0 || System.nanoTime() - relay!!.lastUpstreamSuccess.get() > interval) activeProxyProbe?.invoke()
                             healthFailures = 0
                             nextHealthCheck = System.nanoTime() + interval
                         } catch (_: Exception) {
@@ -374,6 +389,54 @@ class EngineService : Service() {
             val query = Message.newQuery(org.xbill.DNS.Record.newRecord(Name.fromString("one.one.one.one."), Type.A, DClass.IN))
             val answer = Message(dns.resolve(query.toWire()))
             require(answer.header.rcode == 0 && answer.header.getCount(org.xbill.DNS.Section.ANSWER) > 0) { "Tunnel DNS health check failed" }
+        }
+
+        /** Verifies end-to-end TLS 1.3 stunnel + remote proxy responsiveness
+         * without sending any query to a third-party DNS-over-HTTPS provider. */
+        private fun probeProxyBackend(endpoint: Endpoint, kind: ProxyKind, credentials: Pair<String, String>?) {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(endpoint.host, endpoint.port), 6000)
+                socket.soTimeout = 6000
+                val out = socket.getOutputStream()
+                val input = java.io.DataInputStream(socket.getInputStream())
+                when (kind) {
+                    ProxyKind.SOCKS5 -> {
+                        val method = if (credentials != null) 2 else 0
+                        out.write(byteArrayOf(5, 1, method.toByte())); out.flush()
+                        val ver = input.readUnsignedByte()
+                        val chosen = input.readUnsignedByte()
+                        require(ver == 5 && chosen == method) { "Remote SOCKS5 proxy health check failed" }
+                        if (credentials != null) {
+                            val u = credentials.first.toByteArray()
+                            val p = credentials.second.toByteArray()
+                            val buf = java.io.ByteArrayOutputStream()
+                            buf.write(1); buf.write(u.size); buf.write(u); buf.write(p.size); buf.write(p)
+                            out.write(buf.toByteArray()); out.flush()
+                            require(input.readUnsignedByte() == 1 && input.readUnsignedByte() == 0) {
+                                "Remote SOCKS5 proxy rejected credentials"
+                            }
+                        }
+                    }
+                    ProxyKind.HTTP_CONNECT -> {
+                        val auth = credentials?.let {
+                            "Proxy-Authorization: Basic " + java.util.Base64.getEncoder().encodeToString("${it.first}:${it.second}".toByteArray()) + "\r\n"
+                        }.orEmpty()
+                        out.write("CONNECT 0.0.0.0:1 HTTP/1.1\r\nHost: 0.0.0.0:1\r\n$auth\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        val line = StringBuilder()
+                        while (line.length < 128) {
+                            val b = input.read()
+                            if (b < 0 || b == '\n'.code) break
+                            line.append(b.toChar())
+                        }
+                        val status = line.toString().trim()
+                        require(status.startsWith("HTTP/1.")) { "Remote HTTP proxy health check failed" }
+                        require(!status.startsWith("HTTP/1.1 407") && !status.startsWith("HTTP/1.0 407")) {
+                            "Remote HTTP proxy rejected credentials"
+                        }
+                    }
+                }
+            }
         }
 
         private fun freeLoopbackPort(): Int = java.net.ServerSocket(0, 1, java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))).use { it.localPort }
@@ -460,11 +523,11 @@ class EngineService : Service() {
 
         fun answerChallenge(response: String) { management?.answerChallenge(response) }
 
-        /** Times one DoH query through the whole tunnel. */
+        /** Times one health check through the whole tunnel. */
         fun test(): Long {
-            val resolver = dns ?: return -1
+            val runner = activeProxyProbe ?: return -1
             val started = System.nanoTime()
-            return runCatching { probe(resolver); TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) }.getOrDefault(-1)
+            return runCatching { runner(); TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) }.getOrDefault(-1)
         }
 
         /** Sockets bound to the previous network fail; pooled DoH connections
@@ -514,8 +577,9 @@ class EngineService : Service() {
     private class DnsState(val mode: DnsMode, val cache: DnsCache, val synthetic: FakeDns?)
 
     companion object {
-        /** Must equal the owner's TUN MTU for proxy VPN mode. */
-        const val PROXY_MTU = 8500
+        /** Standard 1500 MTU matches physical interfaces and avoids large-frame
+         * stalls; must equal the owner's TUN MTU for proxy VPN mode. */
+        const val PROXY_MTU = 1500
         private const val HEALTH_FAILURES = 3
         private val dnsStates = java.util.concurrent.ConcurrentHashMap<String, DnsState>()
         private val detectedBackends = java.util.concurrent.ConcurrentHashMap<String, ProxyKind>()

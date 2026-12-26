@@ -391,4 +391,80 @@ class SocksRelayTest {
             }
         }
     }
+
+    @Test(timeout = 15000) fun blocksDotMdnsAndPrivateOrMetadataAppDestinations() {
+        HttpBackend().use { backend ->
+            SocksRelay(backend.endpoint, ProxyKind.HTTP_CONNECT) { _, _ -> error("DNS was not requested") }.use { relay ->
+                val blocked = listOf(
+                    "1.1.1.1" to 853,
+                    "198.18.0.2" to 853,
+                    "198.18.0.2" to 443,
+                    "198.18.0.1" to 443,
+                    "224.0.0.251" to 5353,
+                    "192.168.0.1" to 80,
+                    "10.0.0.1" to 443,
+                    "172.16.0.1" to 443,
+                    "169.254.169.254" to 80,
+                    "127.0.0.1" to 8080,
+                    "100.64.0.1" to 443,
+                    "198.18.200.9" to 443,
+                    "fe80::1" to 443,
+                    "fd00:5353::1" to 443,
+                    "::1" to 443,
+                    "::ffff:192.168.1.1" to 80,
+                )
+                for ((host, port) in blocked) {
+                    authenticated(relay).use { socket ->
+                        val output = DataOutputStream(socket.getOutputStream())
+                        output.write(byteArrayOf(5, 1, 0))
+                        if (host == "::ffff:192.168.1.1") {
+                            // Encode raw 16-byte IPv4-mapped IPv6 (ATYP=4) directly.
+                            output.write(4)
+                            output.write(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 192.toByte(), 168.toByte(), 1, 1))
+                            output.writeShort(port)
+                        } else {
+                            output.write(SocksRelay.address(host, port))
+                        }
+                        output.flush()
+                        val input = DataInputStream(socket.getInputStream())
+                        assertEquals("SOCKS5 version for $host:$port", 5, input.readUnsignedByte())
+                        assertEquals("Expected ruleset refusal (2) for $host:$port", 2, input.readUnsignedByte())
+                    }
+                }
+                assertEquals("Blocked destinations must never touch the upstream proxy", 0, backend.connections.get())
+                // Public hostnames still succeed.
+                echo(relay, host = "example.test")
+                assertEquals(1, backend.connections.get())
+            }
+        }
+    }
+
+    @Test(timeout = 15000) fun rejectsUnauthorizedUdpAssociationSenders() {
+        val udpPermitted = runCatching {
+            DatagramSocket(0, InetAddress.getLoopbackAddress()).use { r ->
+                DatagramSocket(0, InetAddress.getLoopbackAddress()).use { s ->
+                    s.send(DatagramPacket(byteArrayOf(0), 1, InetAddress.getLoopbackAddress(), r.localPort))
+                }
+            }
+        }.exceptionOrNull()?.message?.contains("Permission denied") != true
+        org.junit.Assume.assumeTrue("Host policy denies loopback UDP", udpPermitted)
+        val dnsCalls = AtomicInteger()
+        SocksRelay(Endpoint("127.0.0.1", 9), ProxyKind.HTTP_CONNECT, udpOwnerCheck = { _, _ -> false }) { query, reply ->
+            dnsCalls.incrementAndGet(); reply(TunneledDns.response(Message(query), 0).toWire())
+        }.use { relay ->
+            DatagramSocket(0, InetAddress.getLoopbackAddress()).use { datagrams ->
+                datagrams.soTimeout = 600
+                authenticated(relay).use { control ->
+                    val udpPort = request(control, 3, "0.0.0.0", 0)
+                    val question = Message.newQuery(org.xbill.DNS.Record.newRecord(Name.fromString("example.test."), Type.A, DClass.IN)).toWire()
+                    val payload = java.io.ByteArrayOutputStream().also { b ->
+                        DataOutputStream(b).apply { write(byteArrayOf(0, 0, 0, 1, 8, 8, 8, 8)); writeShort(53); write(question) }
+                    }.toByteArray()
+                    datagrams.send(DatagramPacket(payload, payload.size, InetAddress.getLoopbackAddress(), udpPort))
+                    assertThrows(java.net.SocketTimeoutException::class.java) { datagrams.receive(DatagramPacket(ByteArray(4096), 4096)) }
+                    assertEquals(0, dnsCalls.get())
+                }
+            }
+        }
+    }
 }

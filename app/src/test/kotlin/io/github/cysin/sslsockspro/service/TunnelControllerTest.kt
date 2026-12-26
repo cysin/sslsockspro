@@ -18,6 +18,7 @@ import org.junit.Test
 class TunnelControllerTest {
     private class FakePlatform(var profileValue: TunnelProfile?) : TunnelPlatform {
         override var alwaysOn = false
+        override var lockdownEnabled = false
         override var tunOpen = false
         override var engineBound = false
         override var engineReady = false
@@ -39,9 +40,11 @@ class TunnelControllerTest {
         override suspend fun validate(profile: TunnelProfile) { validation?.let { throw it } }
         override fun physicalNetwork() = network
         override fun bindSocketsTo(network: NetworkSnapshot?) { events += "bind:${network?.key}" }
-        override fun advertise(network: NetworkSnapshot) { events += "advertise:${network.key}" }
-        override suspend fun resolveGateways(profile: TunnelProfile, network: NetworkSnapshot) =
-            GatewayPlan(mapOf("192.0.2.1" to listOf("192.0.2.1")), listOf("192.0.2.1|9983"))
+        override fun advertise(network: NetworkSnapshot?) { events += "advertise:${network?.key}" }
+        override suspend fun resolveGateways(profile: TunnelProfile, network: NetworkSnapshot): GatewayPlan {
+            events += "resolve"
+            return GatewayPlan(mapOf("192.0.2.1" to listOf("192.0.2.1")), listOf("192.0.2.1|9983"))
+        }
         override fun establishBlocking(profile: TunnelProfile) { tunOpen = true; events += "establish" }
         override fun closeTun() { tunOpen = false; events += "closeTun" }
         override fun bindEngine(): Boolean { engineBound = true; return true }
@@ -79,10 +82,33 @@ class TunnelControllerTest {
     @Test fun connectEstablishesABlockingTunBeforeStartingTheEngine() {
         val session = connected()
         assertTrue(platform.tunOpen && platform.status.vpnActive && platform.status.running)
-        assertEquals(listOf("bind:wifi", "advertise:wifi", "establish"), platform.events)
+        assertEquals(listOf("bind:wifi", "advertise:wifi", "establish", "resolve"), platform.events)
         assertEquals("VPN connected: TCP and DNS tunneled; other UDP blocked", platform.status.message)
         assertEquals(42L, platform.status.startedAt)
         assertTrue(controller.accepts(session))
+    }
+
+    @Test fun strictNumericGatewaysRejectsHostnameGatewayBeforeNetworkLookup() {
+        val hostProfile = TunnelProfile(name = "host", config = io.github.cysin.sslsockspro.config.StunnelDocument.template("gateway.example"), mode = ConnectionMode.PROXY_VPN)
+        platform.profileValue = hostProfile
+        platform.settingsValue = AppSettings(selectedProfileId = hostProfile.id, strictNumericGateways = true)
+        controller.start(null)
+        scope.runCurrent()
+        assertEquals(ConnectionStage.ERROR, platform.status.stage)
+        assertTrue(platform.status.message.contains("Strict zero physical DNS"))
+        assertTrue("No network resolution or bind may occur", platform.events.isEmpty())
+    }
+
+    @Test fun lockdownStatusIsReportedAndLostNetworkClearsUnderlying() {
+        platform.lockdownEnabled = true
+        connected()
+        assertTrue(platform.status.lockdownEnabled)
+        platform.events.clear()
+        platform.network = null
+        controller.networkChanged()
+        settle()
+        assertEquals(listOf("advertise:null", "bind:null"), platform.events)
+        assertTrue(platform.tunOpen)
     }
 
     @Test fun workerDeathKeepsTheBlockingTunAndReconnectsWithANewSession() {

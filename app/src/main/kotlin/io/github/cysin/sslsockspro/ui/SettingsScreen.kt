@@ -26,6 +26,12 @@ internal fun SettingsScreen(ui: MainViewModel, padding: PaddingValues, onRestore
             Switch(settings.reconnect, onCheckedChange = { enabled -> ui.updateSettings { it.copy(reconnect = enabled) } })
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Require numeric IP gateways (zero physical DNS)", Modifier.weight(1f))
+            Switch(settings.strictNumericGateways, onCheckedChange = { enabled -> ui.updateSettings { it.copy(strictNumericGateways = enabled) } })
+        }
+        Text("Refuses connections to hostname gateways so no DNS lookup ever leaves on your physical Wi-Fi or mobile network.",
+            style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Start the selected local proxy after the phone restarts", Modifier.weight(1f))
             Switch(settings.bootStartLocalProxy, onCheckedChange = { enabled -> ui.updateSettings { it.copy(bootStartLocalProxy = enabled) } })
         }

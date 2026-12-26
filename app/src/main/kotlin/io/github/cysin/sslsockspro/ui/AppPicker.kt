@@ -30,13 +30,24 @@ internal fun AppPicker(selected: List<String>, onChange: (List<String>) -> Unit,
     val apps by produceState<List<AppEntry>?>(null) {
         value = withContext(Dispatchers.IO) {
             val manager = context.packageManager
-            manager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), PackageManager.ResolveInfoFlags.of(0))
+            val launcher = manager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), PackageManager.ResolveInfoFlags.of(0))
                 .distinctBy { it.activityInfo.packageName }
                 .filter { it.activityInfo.packageName != context.packageName }
                 .map { info ->
                     val icon = runCatching { info.loadIcon(manager).toBitmap(96, 96).asImageBitmap() }.getOrNull()
                     AppEntry(info.activityInfo.packageName, info.loadLabel(manager).toString(), icon)
                 }
+            val launcherNames = launcher.map { it.packageName }.toSet()
+            val companions = listOf("com.android.providers.downloads", "com.google.android.gms", "com.android.vending")
+                .filter { it !in launcherNames && it != context.packageName }
+                .mapNotNull { pkg ->
+                    runCatching {
+                        val ai = manager.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
+                        val icon = runCatching { manager.getApplicationIcon(ai).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+                        AppEntry(pkg, manager.getApplicationLabel(ai).toString(), icon)
+                    }.getOrNull()
+                }
+            launcher + companions
         }
     }
     var query by remember { mutableStateOf("") }
@@ -45,7 +56,11 @@ internal fun AppPicker(selected: List<String>, onChange: (List<String>) -> Unit,
     val chosen = selected.toSet()
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Choose VPN coverage") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = { onChange(emptyList()); onDismiss() }) { Text("Route all apps") }
+            TextButton(onClick = { onChange(emptyList()); onDismiss() }) { Text("Route all apps (recommended for zero leaks)") }
+            if (selected.isNotEmpty() && "com.android.providers.downloads" !in selected) {
+                Text("Per-app mode: apps using Android DownloadManager or Google Play Services may send companion traffic outside the VPN unless those system packages are also selected.",
+                    color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodySmall)
+            }
             SecureTextField(query, { query = it }, "Search apps", Modifier.fillMaxWidth())
             val list = apps
             if (list == null) Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }

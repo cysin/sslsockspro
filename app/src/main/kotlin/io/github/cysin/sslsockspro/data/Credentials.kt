@@ -176,6 +176,11 @@ object Credentials {
     }
 
     fun validate(profile: TunnelProfile) {
+        if (profile.mode == ConnectionMode.PROXY_VPN) {
+            require(io.github.cysin.sslsockspro.network.TunneledDns.isValidEndpoint(profile.dnsEndpoint)) {
+                "DNS endpoint must use https://, tls://, or tcp:// without embedded credentials"
+            }
+        }
         if (profile.mode == ConnectionMode.OPENVPN) {
             OpenVpnDocument.validate(profile.openVpnConfig)
             if (!profile.openVpnViaStunnel) return

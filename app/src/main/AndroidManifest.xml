@@ -9,6 +9,10 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <queries>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
+        <!-- Targeted companion packages that carry downloads or system-mediated traffic in per-app VPN mode. -->
+        <package android:name="com.android.providers.downloads" />
+        <package android:name="com.google.android.gms" />
+        <package android:name="com.android.vending" />
     </queries>
     <application android:name=".TunnelApplication" android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules" android:fullBackupContent="false"

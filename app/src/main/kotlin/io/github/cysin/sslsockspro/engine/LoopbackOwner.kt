@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Process
 import android.system.OsConstants
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -19,6 +20,27 @@ class LoopbackOwner(context: Context) {
     fun owned(peer: InetSocketAddress, local: InetSocketAddress): Boolean = runCatching {
         // The connecting app's local end is our peer.
         manager.getConnectionOwnerUid(OsConstants.IPPROTO_TCP, peer, local) == Process.myUid()
+    }.getOrDefault(false)
+
+    /** Verifies a loopback UDP sender belongs to this app before learning a
+     * SOCKS5 UDP association's client port. */
+    fun ownedUdp(peer: InetSocketAddress, local: InetSocketAddress): Boolean = runCatching {
+        manager.getConnectionOwnerUid(OsConstants.IPPROTO_UDP, peer, local) == Process.myUid()
+    }.getOrDefault(false)
+
+    /** Verifies connected loopback UDP ownership lookup works on this build
+     * before enforcing it on SOCKS5 UDP associations. */
+    fun udpAvailable(): Boolean = runCatching {
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        DatagramSocket(0, loopback).use { receiver ->
+            DatagramSocket(0, loopback).use { sender ->
+                sender.connect(loopback, receiver.localPort)
+                ownedUdp(
+                    InetSocketAddress(loopback, sender.localPort),
+                    InetSocketAddress(loopback, receiver.localPort),
+                )
+            }
+        }
     }.getOrDefault(false)
 
     /** Wait for the active VPN's UID range to become visible to the owner

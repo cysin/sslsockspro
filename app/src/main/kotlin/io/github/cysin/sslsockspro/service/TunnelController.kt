@@ -1,6 +1,7 @@
 package io.github.cysin.sslsockspro.service
 
 import io.github.cysin.sslsockspro.config.GatewayPlan
+import io.github.cysin.sslsockspro.data.Gateways
 import io.github.cysin.sslsockspro.engine.EngineEvent
 import io.github.cysin.sslsockspro.model.ConnectionMode
 import io.github.cysin.sslsockspro.model.ConnectionStage
@@ -84,12 +85,16 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
         platform.challenge(null)
         val requestSession = session
         try {
+            val settings = platform.settings()
             val selected = platform.profile(id) ?: error("Profile no longer exists")
             if (requestSession != session) return
             if (profile?.id != selected.id) platform.status = ConnectionStatus(profileId = selected.id)
             profile = selected
             state(ConnectionStage.VALIDATING, "Checking configuration and credentials")
             platform.validate(selected)
+            if (settings.strictNumericGateways && Gateways.lookedUpNames(selected).isNotEmpty()) {
+                throw IllegalArgumentException("Strict zero physical DNS is enabled. Replace gateway hostnames with IP addresses so no DNS leaves on the physical network.")
+            }
             if (selected.mode == ConnectionMode.LOCAL_PROXY) {
                 check(!platform.alwaysOn) { "Turn off Android always-on VPN before using local proxy mode" }
                 platform.closeTun()
@@ -102,10 +107,12 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
                 "Android Private DNS is set to a strict provider. Choose Automatic or Off in Android Private DNS settings to use the VPN's encrypted DNS. No DNS was sent directly."
             }
             platform.advertise(current)
-            gateways = platform.resolveGateways(selected, current)
             if (selected.mode != ConnectionMode.LOCAL_PROXY && platform.vpnPermissionMissing()) error("Approve the Android VPN permission before connecting")
+            // Open the blocking TUN BEFORE gateway resolution so routed apps
+            // cannot transmit directly during startup or bootstrap DNS lookups.
             if (selected.mode == ConnectionMode.PROXY_VPN) platform.establishBlocking(selected)
             if (selected.mode == ConnectionMode.OPENVPN && !platform.tunOpen) platform.establishBlocking(selected)
+            gateways = platform.resolveGateways(selected, current)
             state(ConnectionStage.CONNECTING, if (selected.mode == ConnectionMode.LOCAL_PROXY) "Starting local TLS listeners" else "Traffic blocked until the tunnel is ready")
             if (!platform.engineReady && !platform.engineBound) check(platform.bindEngine()) { "Could not start native engine worker" }
             else launchEngine()
@@ -197,6 +204,7 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
         val previous = network
         if (replacement?.key == previous?.key && replacement?.signature == previous?.signature) return
         network = replacement
+        if (replacement == null) platform.advertise(null)
         platform.bindSocketsTo(replacement)
         val established = platform.status.stage == ConnectionStage.CONNECTED || platform.status.stage == ConnectionStage.LISTENING
         when {
@@ -270,7 +278,7 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
         if (platform.tunOpen) return
         intentionalStop = true
         profile = null
-        platform.status = platform.status.copy(running = false, vpnActive = false, alwaysOn = platform.alwaysOn)
+        platform.status = platform.status.copy(running = false, vpnActive = false, alwaysOn = platform.alwaysOn, lockdownEnabled = platform.lockdownEnabled)
         platform.stopService()
     }
 
@@ -300,6 +308,7 @@ class TunnelController(private val platform: TunnelPlatform, private val scope: 
         val old = platform.status
         platform.status = old.copy(stage = stage, profileId = profile?.id, message = message,
             running = profile != null, vpnActive = platform.tunOpen, alwaysOn = platform.alwaysOn,
+            lockdownEnabled = platform.lockdownEnabled,
             startedAt = if (old.startedAt == 0L && (stage == ConnectionStage.CONNECTED || stage == ConnectionStage.LISTENING)) platform.now() else old.startedAt)
         platform.log(message)
         platform.notify(message)

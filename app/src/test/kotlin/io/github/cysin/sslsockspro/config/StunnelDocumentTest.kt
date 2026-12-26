@@ -88,4 +88,14 @@ class StunnelDocumentTest {
             StunnelDocument.parse(source).renderRuntime("/runtime", { it }, listeners = mapOf("proxy" to Endpoint("0.0.0.0", 40001)))
         }
     }
+
+    @Test fun vpnOnlySectionOmitsOtherListenersAndRemotes() {
+        val source = StunnelDocument.template("192.0.2.1") + "\n[ssh]\naccept = 127.0.0.1:2222\nconnect = hidden.example:22\n"
+        val runtime = StunnelDocument.parse(source).renderRuntime("/runtime", { "/private/$it" },
+            listeners = mapOf("proxy" to Endpoint("127.0.0.1", 40001)), onlySection = "proxy")
+        assertTrue(runtime.contains("[proxy]\naccept = 127.0.0.1:40001\n"))
+        assertFalse(runtime.contains("[ssh]"))
+        assertFalse(runtime.contains("2222"))
+        assertFalse(runtime.contains("hidden.example"))
+    }
 }

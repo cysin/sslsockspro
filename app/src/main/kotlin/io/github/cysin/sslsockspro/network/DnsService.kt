@@ -17,8 +17,9 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** DNS for routed apps. Answers what needs no network locally (AAAA when
- * IPv6 is blocked, cached answers, synthetic addresses) and sends the rest as
- * DNS-over-HTTPS through the tunnel. Nothing ever leaves outside the tunnel. */
+ * IPv6 is blocked, local/private names and reverse lookups, cached answers,
+ * synthetic addresses) and sends the rest through the tunnel. Nothing ever
+ * leaves outside the tunnel, and LAN/private names never leak upstream. */
 class DnsService(
     private val upstream: (ByteArray, (ByteArray) -> Unit) -> Unit,
     private val cache: DnsCache,
@@ -32,6 +33,13 @@ class DnsService(
             reply(TunneledDns.failure(query)); return
         }
         if (question.dClass == DClass.IN) {
+            val name = question.name.toString(true).lowercase(Locale.ROOT)
+            if (name == "localhost" || name.endsWith(".localhost")) {
+                reply(localhostAnswer(message, question.type, ipv6)); return
+            }
+            if (isLocalOrPrivateQuery(name)) {
+                reply(TunneledDns.response(message, Rcode.NXDOMAIN).toWire()); return
+            }
             // Android blocks IPv6 in this VPN; asking upstream would only add a round trip.
             if (question.type == Type.AAAA && !ipv6) { reply(TunneledDns.response(message, Rcode.NOERROR).toWire()); return }
             synthetic?.let { names ->
@@ -44,6 +52,66 @@ class DnsService(
         }
         cache.lookup(message)?.let { reply(it); return }
         upstream(query) { response -> cache.store(message, response); reply(response) }
+    }
+
+    companion object {
+        private val LOCAL_SUFFIXES = listOf(".local", ".home.arpa", ".lan", ".home", ".internal", ".localdomain", ".intranet", ".corp", ".private", ".invalid")
+
+        private fun localhostAnswer(message: Message, type: Int, ipv6: Boolean): ByteArray {
+            val response = TunneledDns.response(message, Rcode.NOERROR)
+            when (type) {
+                Type.A -> response.addRecord(ARecord(message.question.name, DClass.IN, 60L, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))), Section.ANSWER)
+                Type.AAAA -> if (ipv6) response.addRecord(AAAARecord(message.question.name, DClass.IN, 60L, InetAddress.getByAddress(ByteArray(16).also { it[15] = 1 })), Section.ANSWER)
+            }
+            return response.toWire()
+        }
+
+        /** True for single-label hostnames, RFC 6761/6762 local names, and
+         * reverse-DNS lookups for non-global IPv4/IPv6 ranges that must never
+         * be forwarded to an external DNS resolver. */
+        internal fun isLocalOrPrivateQuery(rawName: String): Boolean {
+            val name = rawName.trimEnd('.').lowercase(Locale.ROOT)
+            if (name.isEmpty() || !name.contains('.')) return true
+            if (LOCAL_SUFFIXES.any { name.endsWith(it) }) return true
+            if (name.endsWith(".in-addr.arpa")) return isPrivateIpv4Reverse(name.removeSuffix(".in-addr.arpa"))
+            if (name.endsWith(".ip6.arpa")) return isPrivateIpv6Reverse(name.removeSuffix(".ip6.arpa"))
+            return false
+        }
+
+        private fun isPrivateIpv4Reverse(prefix: String): Boolean {
+            val labels = prefix.split('.').reversed()
+            if (labels.isEmpty() || labels.size > 4) return true
+            val octets = labels.map { it.toIntOrNull()?.takeIf { v -> v in 0..255 } ?: return true }
+            val a = octets[0]
+            val b = octets.getOrNull(1)
+            val c = octets.getOrNull(2)
+            return when {
+                a == 0 || a == 10 || a == 127 || a >= 224 -> true
+                a == 100 && (b == null || b in 64..127) -> true
+                a == 169 && (b == null || b == 254) -> true
+                a == 172 && (b == null || b in 16..31) -> true
+                a == 192 && b == 168 -> true
+                a == 192 && b == 0 && c == 0 -> true
+                a == 198 && (b == null || b in 18..19) -> true
+                else -> false
+            }
+        }
+
+        private fun isPrivateIpv6Reverse(prefix: String): Boolean {
+            val nibbles = prefix.split('.').reversed()
+            if (nibbles.isEmpty() || nibbles.size > 32) return true
+            if (nibbles.any { it.length != 1 || it[0] !in "0123456789abcdef" }) return true
+            val hex = nibbles.joinToString("")
+            return when {
+                hex.startsWith("ff") -> true // multicast
+                hex.startsWith("fc") || hex.startsWith("fd") -> true // ULA (incl. fd00:5353::)
+                hex.startsWith("fe8") || hex.startsWith("fe9") || hex.startsWith("fea") || hex.startsWith("feb") -> true // link-local
+                hex.startsWith("fec") || hex.startsWith("fed") || hex.startsWith("fee") || hex.startsWith("fef") -> true // deprecated site-local
+                hex.length >= 24 && hex.startsWith("00000000000000000000ffff") -> true // IPv4-mapped
+                hex.length >= 31 && hex.take(31).all { it == '0' } -> true // :: and ::1
+                else -> false
+            }
+        }
     }
 }
 
